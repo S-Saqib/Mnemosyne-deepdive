@@ -2,3 +2,6 @@ workload_generator_scripts/*.txt
 rocksdb-8.9.1/
 v8.9.1*
 *.pdf
+workload_generator_scripts/filter_fp*/
+workload_generator_scripts/range-mix*/
+workload_generator_scripts/rw-mix*/

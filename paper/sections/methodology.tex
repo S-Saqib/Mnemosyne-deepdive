@@ -1,0 +1,142 @@
+\section{Experimental Methodology}
+\label{sec:method}
+
+\subsection{Implementation and Platform}
+\label{sec:method:impl}
+
+All methods run in one fork of RocksDB~8.9.1 that already contains Mnemosyne and
+Mnemosyne$^{+}$. We added ElasticBF (re-implemented), SHaMBa (ported) and Monkey (a
+per-level bits-per-key list computed from the level sizes after loading). One benchmark
+driver loads the database of every method from the same workload file, runs the same
+query file, and prints RocksDB's block cache statistics by block type. Workloads are
+generated with KVBench's \texttt{load\_gen}~\cite{zhu2024kvbench}. Generation is
+deterministic, so every method sees the same keys in the same order.
+
+We ran all experiments on a server with two Intel Xeon Gold 6126 CPUs (24 cores), 187\,GB
+of DRAM and Ubuntu 24.04 (Linux 6.8, GCC 13.3). Databases are stored on a RAM file system
+(\texttt{tmpfs}) without direct I/O. We do not measure time. Every block cache miss is a
+read that a disk-based deployment would issue to the device, so miss counts do not depend
+on the device and can be reproduced exactly.
+\authnote{The README lists the authors' original testbed (Xeon Gold 6230, Optane). State
+here which machine ran which experiment.}
+
+\subsection{Equal Memory}
+\label{sec:method:memory}
+
+Comparisons are only meaningful at equal memory. Each method gets a total budget of
+$M = Y\cdot X$, where $X$ is the total size of RocksDB's index and filter blocks in the
+same configuration (bits-per-key, SST size, block size, fill order), measured with
+\texttt{sst\_dump} after loading. The default is $Y=2$. Index and filter blocks are cached
+in the block cache with high priority (90\% of the cache is reserved for high-priority
+blocks) and are not pinned, so they compete with data blocks.
+
+Each method's block cache is $M$ minus the memory it keeps outside the cache:
+\begin{itemize}
+\item \emph{ElasticBF}: its unit budget ($b$ bits per key) plus 520\,B of metadata per
+segment. At $b=12$ this is 3.0\,MB of units plus 4.2\,MB of segment metadata, so its
+block cache is 14.1\,MB instead of 21.3\,MB at $Y=2$. When this fixed memory exceeds $M$,
+ElasticBF gets an empty block cache and still uses more memory than the budget. We flag
+these cases.
+\item \emph{Mnemosyne$^{+}$}: its per-file read windows, 136\,B per file. This is
+negligible with 1\,MB files but reaches 4.3\,MB (25\% of $M$) with 64\,KB files.
+\end{itemize}
+Methods whose filters are larger than RocksDB's (for example, because of per-level
+rounding) do not get a larger cache, so any extra filter bytes compete inside the same
+cache.
+
+\textbf{One cache shard.} RocksDB shards its LRU cache by default. With small caches,
+each shard is then smaller than the metadata of one large file, and shards fill
+unevenly. All results except those marked \rerun use a single shard, which isolates the
+effect of the allocation from that of sharding.
+
+\subsection{Metrics}
+\label{sec:method:metrics}
+
+Our main metric is the number of block cache misses during the query phase, split into
+data, index and filter blocks. For a lookup workload with a fraction $Z$ of zero-result
+lookups out of $Q$ lookups, $(1-Z)Q$ data block reads are necessary, the first term of
+Eq.~\ref{eq:cost}. The rest are \emph{avoidable}: false-positive data reads plus index and
+filter misses. We also report false positives, filter probes, filter sizes and the
+actual bits-per-key of each method.
+
+\subsection{Workloads and Parameters}
+\label{sec:method:workloads}
+
+Table~\ref{tab:params} lists the parameters. By default, we load 2M unique keys
+(64\,B keys, 960\,B values, 2\,GB in total) in random order, with $T=10$, 1\,MB memtables
+and SST files, 4\,KB blocks and no compression. This gives about 2{,}070 SST files in
+$L_3$--$L_6$, with 7.6\,MB of index blocks and 3.05\,MB of filters at 12 bits-per-key.
+We then run 1M point lookups, of which a fraction $Z$ are zero-result. Existing and
+zero-result lookups are interleaved. Existing lookups are uniform over the loaded keys,
+and zero-result lookups are uniform over the key space. The query phase contains no
+writes unless stated otherwise. The database is small so that we can run the more than
+2{,}500 method--configuration pairs in this paper. Because the budget scales with $X$, the
+metadata-to-cache ratio and the number of files per level are what matter, and they
+match a larger database with proportionally larger files.
+\expnote{Repeat the baseline (\S\ref{sec:res:baseline}) with 20M and 200M keys and
+proportionally larger memtables, files and cache, to show that the conclusions do not
+depend on scale.}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\caption{Parameters (defaults in bold).}
+\label{tab:params}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Parameter & Values \\
+\midrule
+Entries, key/value size & \textbf{2M}, \textbf{64\,B/960\,B} \\
+Size ratio $T$, compression & \textbf{10}, \textbf{none} \\
+Bits-per-key $b$ & 6, \textbf{12}, 18 \\
+Zero-result lookups $Z$ & 0, 20, 40, \textbf{60}, 80, 100\% \\
+Lookup distribution & \textbf{uniform}, normal $\sigma{=}5$, normal $\sigma{=}1$ \\
+Memory budget $Y$ (\,$\times X$) & 0.5, 1.25, \textbf{2}, 8, 32, 128, 512 \\
+SST file / memtable size & 64\,K, 256\,K, \textbf{1\,M}, 4\,M, 16\,M, 64\,M \\
+Data block size & \textbf{4\,K}, 8\,K, 16\,K, 32\,K \\
+Key span of levels & \textbf{as loaded}, 5 controlled layouts (Tab.~\ref{tab:span}) \\
+Fill order & fillseq, \textbf{filluniquerandom}, fillrandom \\
+Point:range mix & 0:100 \dots\ \textbf{100:0} (100-entry scans) \\
+Read:write mix & \textbf{100:0} \dots\ 0:100 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Cache Warmth}
+\label{sec:method:warm}
+
+The driver loads and queries each method in turn. Monkey, Mnemosyne and SHaMBa reopen
+their database with the block cache used during loading, so their query phase starts
+\emph{warm}. RocksDB, Mnemosyne$^{+}$ (which copies Mnemosyne's database) and ElasticBF
+start with a \emph{cold}, empty cache. The cold methods pay roughly one index miss and
+one filter miss per SST file (about 2{,}000 of each). The warm methods start with a cache
+that also holds metadata of files that compaction has already deleted. We report results
+as measured and quantify the effect in \S\ref{sec:res:warm}.
+\expnote{Rerun every experiment with an empty block cache for all methods before the
+query phase, and add the warm-cache run as a sensitivity result. This is the most
+important rerun before submission.}
+
+\subsection{Threats to Validity}
+\label{sec:method:threats}
+
+\emph{Repetitions.} Workload generation and the engine are deterministic up to the
+timing of background compactions. That timing changes which files exist and therefore
+the false positives. Each data point is a single run. The default configuration ($b=12$,
+2X, uniform) was run independently by three of our experiments, which gives a first
+estimate of the variation. At $Z=60\%$, the three totals differ by 0.4\% (RocksDB),
+1.1\% (Monkey-BU), 0.1\% (Mnemosyne), 1.8\% (ElasticBF) and 2.8\% (SHaMBa). Across all
+bits-per-key and $Z\le 80\%$, two runs differ by at most 4.1\%. At $Z=100\%$, where only
+a few thousand misses remain, they differ by up to 20\%. Differences of a few percent
+between methods are therefore \emph{not} rankings, and we do not interpret them as such.
+\expnote{Three runs per point, with min/max error bars or a table of the coefficient of
+variation; this also tells how many of the small differences in \S\ref{sec:results} are
+noise.}
+\emph{Re-implementations.} ElasticBF has no public code, and its behavior depends on
+choices the paper leaves open, such as how compaction outputs inherit hotness. SHaMBa's
+thresholds differ between its paper (0.1/0.2) and its code (0.01/0.02), and we use the
+code's. \expnote{Sensitivity of ElasticBF to its segment size and lifetime, and of SHaMBa
+to its thresholds and its skip policy (none, P, F).}
+\emph{Misses vs.\ time.} Avoiding misses is what every method targets, but CPU costs
+(hashing, probing modules, maintaining statistics) are not captured; see
+\S\ref{sec:res:e2e}.

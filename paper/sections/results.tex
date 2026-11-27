@@ -1,0 +1,491 @@
+\section{Experimental Results}
+\label{sec:results}
+
+Unless stated otherwise, all results use the defaults in bold in Table~\ref{tab:params}
+and count the block cache misses of the 1M lookups of the query phase.
+
+%% -------------------------------------------------------------------------------------
+\subsection{Lookup Mix and Bits-per-Key}
+\label{sec:res:baseline}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_baseline}
+\vspace{-6mm}
+\caption{Block cache misses at 2X memory, uniform lookups. (a) With 60\% zero-result
+lookups, 400K misses are necessary (one data block per existing key), so the axis starts
+at 380K. (b) With only zero-result lookups (log scale), every miss is avoidable.}
+\label{fig:baseline}
+\end{figure*}
+
+Figure~\ref{fig:baseline} shows total misses at 2X memory for 6, 12 and 18 bits-per-key,
+at 60\% and 100\% zero-result lookups. Table~\ref{tab:fp} lists the false positives
+behind them.
+
+\textbf{Necessary reads dominate.} At $Z=0$ and 12 or 18 bits-per-key, all methods
+except SHaMBa are within 1.4\% of the 1M necessary data reads. At 6 bits-per-key,
+RocksDB already reads 4.8\% more than necessary. At $Z=60\%$ and 12 bits-per-key,
+the avoidable misses are 8.7K for RocksDB, 3.0--3.8K for Monkey and Mnemosyne, 6.7K for
+Mnemosyne$^{+}$, 61K for ElasticBF and 83K for SHaMBa, against 400K necessary reads.
+RocksDB, Monkey and Mnemosyne thus differ by about 1\% of the total, which is within the
+run-to-run variation (\S\ref{sec:method:threats}). Filter tuning becomes visible only
+when filters are weak or nearly all lookups are zero-result. At 6 bits-per-key, Monkey
+saves 7.2\% of RocksDB's misses at $Z=60\%$, 11\% at $Z=80\%$ and 29\% (Monkey-TD) at
+$Z=100\%$. At $Z=100\%$ and 12 bits-per-key, RocksDB incurs 7.5K misses and Monkey and
+Mnemosyne 4.0--4.6K. At 18 bits-per-key, RocksDB incurs 2.6K, of which 2.2K are cold
+index and filter misses (\S\ref{sec:res:warm}), while Monkey and Mnemosyne incur 0.3--0.6K.
+
+\textbf{Level-aware and file-aware allocation remove the same false positives.} Moving
+bits to the upper levels cuts false positives by 55--60\% at 6 bits-per-key and by
+24--37\% at 12 (Table~\ref{tab:fp}). Monkey-TD has the lowest FPR per probe because its
+tree has more, smaller levels. It also probes more filters, so its FP count is not
+proportionally lower. Mnemosyne's FP counts are within 10\% of Monkey-BU's
+(\S\ref{sec:res:mnemosyne} explains why).
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\caption{False positives (FP) and FPR per filter probe at $Z=60\%$, uniform lookups, 2X
+memory. \rerun}
+\label{tab:fp}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{6 bits-per-key} & \multicolumn{2}{c}{12 bits-per-key} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Method & FP & FPR & FP & FPR \\
+\midrule
+RocksDB & 104.6K & 5.30\% & 4.6K & 0.38\% \\
+Monkey-BU & 43.9K & 3.65\% & 3.2K & 0.26\% \\
+Monkey-TD & 41.4K & 1.85\% & 2.9K & 0.17\% \\
+Mnemosyne & 47.1K & 3.67\% & 3.5K & 0.19\% \\
+Mnemosyne$^{+}$ & 47.1K & 3.67\% & 3.5K & 0.19\% \\
+ElasticBF & 95.9K & 5.31\% & 52.0K & 3.43\% \\
+SHaMBa & 390.8K & 9.23\% & 66.9K & 5.29\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{ElasticBF and SHaMBa pay for a regime they are not in.} Under uniform lookups,
+no segment is hotter than another. Yet ElasticBF's multi-queue still promotes segments
+that happen to be accessed again before they expire, and each promotion takes the only
+unit of an expired segment. At the end of the 12 bits-per-key, $Z=60\%$ run, 600 of
+8{,}056 segments have no filter unit. They receive 3\% of the probes but cause most of
+the 47K false positives, and the 11.3K unit loads appear as filter misses. ElasticBF's
+block cache is also a third smaller than the others' because its units and segment
+metadata are charged to the budget (\S\ref{sec:method:memory}). SHaMBa's skip policy
+\emph{P} probes only the first module (6 bits-per-key at $b=12$) for most files. At the end
+of the run, only 1.9\,MB of its 3.1\,MB of filters is in the cache, and its FPR is
+$14\times$ RocksDB's.
+SHaMBa thus has 18\% more misses than RocksDB at 12 bits-per-key and 44\% more at 6.
+SHaMBa's advantage is to need less filter memory, which pays off only when memory is
+short (\S\ref{sec:res:memory}).
+
+\takeaway{With a block cache of 2X the metadata, the necessary data reads make up nearly
+all misses. Filter allocation matters at 6 bits-per-key or when nearly all lookups are
+zero-result. There, giving more bits to the upper levels removes 25--60\% of false
+positives, whether per level (Monkey) or per file (Mnemosyne).}
+
+%% -------------------------------------------------------------------------------------
+\subsection{When Does Workload Awareness Help?}
+\label{sec:res:mnemosyne}
+
+Across all our read-only experiments, Mnemosyne is within the run-to-run variation of
+Monkey-BU. The reason lies in when Mnemosyne decides. It assigns bits-per-key when a
+file's filter is built, during flushes and compactions, using the access statistics
+collected so far. In our experiments, like in any database that is bulk-loaded and then
+queried, all filters are built during the load phase, which has no lookups. Mnemosyne's
+allocation then follows the file sizes, as Monkey's does. Its filters at 12 bits-per-key
+total 3.12\,MB, against 3.15\,MB for Monkey-BU. A read-only query phase triggers no
+compaction, so the statistics it gathers are never used. The read:write mixes
+(\S\ref{sec:res:mixes}) add writes, but their lookups follow a narrow normal
+distribution, so few compacted files have useful statistics. Mnemosyne stays within 1\%
+of RocksDB there too.
+
+This does not contradict the Mnemosyne paper, which targets workloads in which lookups
+and compactions interleave over long periods. It does bound when its machinery pays off.
+Workload-aware allocation needs lookups to be observed \emph{before} filters are
+(re)built, and the lookup distribution to stay stable until they are used.
+\expnote{The experiment where Mnemosyne should win: load, run a skewed lookup phase,
+force a full compaction (\texttt{CompactRange}) so that every filter is rebuilt with the
+statistics, then rerun the same lookups. Also run a long mixed phase with a shifting hot
+range, which tests how fast the statistics adapt and what a wrong prediction costs.}
+\expnote{Mnemosyne$^{+}$ is consistently 1--3K misses worse than Mnemosyne in the
+default setting. About 2K of this is its cold start. Check that the rest is the memory
+of its read windows and not a bug.}
+
+%% -------------------------------------------------------------------------------------
+\subsection{Lookup Skew}
+\label{sec:res:skew}
+
+Table~\ref{tab:skew} repeats the default experiment with lookups drawn from a normal
+distribution centered on the middle of the key space. With $\sigma=1$, lookups fall in a
+narrow hot range. With $\sigma=5$, the range is wider. Skew turns some necessary data
+reads into cache hits and concentrates filter probes on a few files.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\caption{Misses (thousands) under lookup skew, 2X memory. Cold-cache methods in italics
+(\S\ref{sec:res:warm}).}
+\label{tab:skew}
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+ & \multicolumn{3}{c}{6 bpk, $Z=60\%$} & \multicolumn{3}{c}{6 bpk, $Z=100\%$} & \multicolumn{3}{c}{12 bpk, $Z=60\%$} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}
+Method & unif. & $\sigma5$ & $\sigma1$ & unif. & $\sigma5$ & $\sigma1$ & unif. & $\sigma5$ & $\sigma1$ \\
+\midrule
+\emph{RocksDB} & 485 & 452 & 366 & 104 & 72 & 5.6 & 409 & 400 & 337 \\
+Monkey-BU & 447 & 440 & 378 & 74 & 62 & 9.2 & 403 & 400 & 353 \\
+Monkey-TD & 445 & 441 & 375 & 69 & 56 & 8.1 & 408 & 401 & 354 \\
+Mnemosyne & 451 & 447 & 378 & 74 & 65 & 13.4 & 404 & 401 & 354 \\
+\emph{Mnemosyne$^{+}$} & 453 & 441 & 362 & 76 & 59 & 5.3 & 407 & 398 & 337 \\
+\emph{ElasticBF} & 505 & \textbf{422} & 370 & 152 & \textbf{29} & 9.5 & 465 & 416 & 365 \\
+SHaMBa & 698 & 643 & 458 & 402 & 340 & 140 & 481 & 460 & 377 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{ElasticBF's regime.} At 6 bits-per-key with moderate skew ($\sigma=5$),
+ElasticBF has the fewest misses of all methods. At $Z=100\%$ it has 29K, against 56K for
+the best static allocation and 72K for RocksDB. This is the regime its paper targets: a
+small budget whose units can be moved to a hot set of segments. At 12 bits-per-key a
+single unit is already accurate, and ElasticBF is again the second worst.
+\textbf{Narrow skew hides filters.} With $\sigma=1$, the hot keys' data, index and filter
+blocks all fit in the cache. With only zero-result lookups, every method except SHaMBa
+has at most 13K misses. The remaining ranking (RocksDB and Mnemosyne$^{+}$ ahead of Monkey and
+Mnemosyne by about 5\%) comes from cache warmth, not from the allocation
+(\S\ref{sec:res:warm}).
+\expnote{Zipfian lookups, and skew that differs between existing and zero-result
+lookups (e.g., zero-result lookups concentrated in one key range).}
+
+%% -------------------------------------------------------------------------------------
+\subsection{Memory Budget}
+\label{sec:res:memory}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_cache_size}
+\vspace{-6mm}
+\caption{Misses vs.\ memory budget, 12 bits-per-key, $Z=60\%$. $X$ is RocksDB's index
+and filter size (10.65\,MB). At 0.5X, ElasticBF's fixed memory exceeds the budget.}
+\label{fig:cachesize}
+\end{figure*}
+
+Figure~\ref{fig:cachesize} varies the budget from 0.5X to 512X at 12 bits-per-key.
+
+\textbf{Below the metadata size, index blocks dominate.} At 0.5X (5.3\,MB), the index and
+filter blocks do not fit. Index and filter misses (558--732K) exceed the data misses for
+every method that caches its filters. The ranking then follows how much memory each
+method's metadata takes, not how well it allocates bits. SHaMBa (1.05M misses), which
+caches mostly first modules, and Monkey-BU (1.05M) are slightly better than RocksDB
+(1.07M). Mnemosyne (1.10M) and Mnemosyne$^{+}$ (1.14M) are worse. ElasticBF has the
+fewest misses (0.93M), because its filter units cannot be evicted. However, its 7.2\,MB
+of units and segment metadata exceed the 5.3\,MB budget, so it receives no block cache
+and still uses 36\% more memory than the others. Its result is not an equal-memory
+comparison.
+
+\textbf{Above it, the data cache decides.} From 2X upward, all metadata fits. Misses
+then fall with the space left for data blocks and level off at about 277K from 128X on.
+This is close to the $\approx$275K distinct data blocks that 400K uniform lookups over
+500K data blocks touch, which are compulsory misses. Between 2X and 512X, the methods that cache their filters stay within 5\% of
+each other under uniform lookups. ElasticBF stays 8--14\% and SHaMBa 3--19\% above
+RocksDB, because of their false positives. Under skew (b, c), the curves
+fall faster, because the hot set fits sooner. The gaps between methods at 8X and 32X are
+explained in \S\ref{sec:res:warm}.
+\expnote{A finer sweep between 0.5X and 2X (0.75X, 1X, 1.25X, 1.5X) at 6, 12 and 18
+bits-per-key. This is where methods switch rank. The 1.25X results of
+\S\ref{sec:res:span} and \S\ref{sec:res:fill} suggest that Mnemosyne then loses index
+blocks faster than Monkey.}
+
+%% -------------------------------------------------------------------------------------
+\subsection{Cache Warmth Changes Rankings}
+\label{sec:res:warm}
+
+Table~\ref{tab:warm} groups the methods by whether their query phase starts with the
+loading cache (warm) or an empty one (cold, \S\ref{sec:method:warm}). At 2X and uniform
+lookups, the difference is small and easy to see: the cold methods pay about 2.0K index
+and 2.1K filter misses, one per SST file, and the warm ones almost none. Most of the
+apparent index and filter advantage of Monkey and Mnemosyne over RocksDB in
+Figure~\ref{fig:baseline} is these cold misses.
+
+The effect reverses and grows with larger caches under skew. At 8X with $\sigma=1$, all
+three cold methods have 155--178K misses, and all four warm methods 230--236K. The
+difference is entirely in data misses, and the grouping follows warmth, not allocation.
+Mnemosyne and Mnemosyne$^{+}$ share the same files and filters, yet differ by 32\%.
+Our hypothesis is that the warm cache is full of index and filter blocks of files that
+compaction deleted during the load. Those blocks are high priority and never accessed
+again, so they occupy the high-priority pool and leave less space for data blocks. The
+filter memory measurements support it. At the end of the lookups, the filter blocks in
+the cache exceed the live filter bytes by 23--35\% for warm Mnemosyne and Monkey-TD at
+12 bits-per-key, and by up to 80\% at 18, against 12--17\% for cold RocksDB (these
+measurements predate the single-shard cache).
+\expnote{Confirm the hypothesis: rerun with a fresh cache for every method, and log the
+bytes of the cache held by blocks of deleted files at the start of the query phase.}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\caption{Misses (thousands) at 12 bits-per-key, $Z=60\%$, grouped by cache state at the
+start of the query phase.}
+\label{tab:warm}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+State & Method & 2X unif. & 32X unif. & 8X $\sigma1$ & 32X $\sigma5$ \\
+\midrule
+\multirow{3}{*}{cold} & RocksDB & 410 & 358 & 155 & 230 \\
+ & Mnemosyne$^{+}$ & 407 & 357 & 156 & 230 \\
+ & ElasticBF & 469 & 400 & 178 & 250 \\
+\midrule
+\multirow{4}{*}{warm} & Monkey-BU & 407 & 375 & 230 & 298 \\
+ & Monkey-TD & 404 & 369 & 230 & 279 \\
+ & Mnemosyne & 404 & 372 & 230 & 286 \\
+ & SHaMBa & 470 & 409 & 236 & 293 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\takeaway{The cache state at the start of a measurement can matter more than the filter
+allocation: up to 33\% fewer misses for the same allocation. Benchmarks of filter
+tuning must start every method from the same cache state and report which one.}
+
+%% -------------------------------------------------------------------------------------
+\subsection{SST File Size and Block Size}
+\label{sec:res:layout}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_layout_params}
+\vspace{-6mm}
+\caption{SST file size (a, b) and data block size (c, d), 12 bits-per-key, $Z=60\%$,
+1.25X memory recomputed for every size. Index+filter misses on a log scale (values below
+10 are drawn at 10).}
+\label{fig:layout}
+\end{figure*}
+
+Figure~\ref{fig:layout} varies the SST file size (with the memtable) and the data block
+size at 1.25X memory. The budget is recomputed from RocksDB's metadata at each size.
+
+\textbf{Small files: many index blocks.} With 64\,KB files, the database has 31.9K files
+and 14.0\,MB of metadata (9.8\,MB index, 4.2\,MB filters). Index and filter misses are
+265--545K, as many as the data misses. SHaMBa, which caches about half of its filter
+bytes, has the fewest misses (699K). Mnemosyne (720K) is next, then Monkey-BU (737K) and
+RocksDB (742K). Mnemosyne$^{+}$ is the worst (947K) because its read windows, 136\,B per
+file, take 4.3\,MB of its 17.5\,MB budget. ElasticBF (929K) has one segment per file, and
+its 16.6\,MB of segment metadata plus its units exceed the budget. From 4\,MB files on, all metadata fits, and the methods that cache their filters
+are within 2.5\% of each other.
+Under $\sigma=5$ skew (not shown), the hot metadata mostly fits, and the methods that
+cache their filters have at most 40K index and filter misses at 64\,KB.
+
+\textbf{Large blocks: fewer but costlier cache entries.} With 32\,KB blocks, the index
+shrinks from 7.6\,MB to 1.2\,MB, so the 1.25X budget falls from 13.3\,MB to 5.3\,MB.
+Meanwhile every data block that enters the cache is 8 times larger and evicts more
+metadata. Index and filter misses grow 7--19$\times$ from 4\,KB to 32\,KB blocks for every
+method except SHaMBa, whose smaller cached filters leave room for the index. At 32\,KB,
+SHaMBa has the fewest misses (474K vs.\ 518K for Monkey-BU and 567K for RocksDB), and
+Monkey-TD and Mnemosyne$^{+}$ the most among the caching methods (616K and 623K).
+ElasticBF's fixed memory exceeds the whole budget from 16\,KB on. At 18 bits-per-key the
+picture is the same (Monkey-BU 470K, RocksDB 514K, SHaMBa 423K at 32\,KB). Under
+$\sigma=5$ skew, the misses of every method except ElasticBF change by less than 2\%
+across block sizes, because the hot metadata fits.
+
+\takeaway{When metadata does not fit, index blocks, not filters, are the main source of
+avoidable misses, and the method with the smallest cached footprint wins. Methods that
+keep memory per file (Mnemosyne$^{+}$) or per segment (ElasticBF) suffer most from small
+files.}
+\expnote{Partitioned index and filters (\texttt{partition\_filters},
+\texttt{kTwoLevelIndexSearch}) at 64\,KB--1\,MB files and 16--32\,KB blocks. Partitioning
+is RocksDB's own answer to index pressure and may dominate every allocation method
+here. Also pin the top-level index.}
+
+%% -------------------------------------------------------------------------------------
+\subsection{Key Span of the Levels}
+\label{sec:res:span}
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\caption{Controlled layouts: part of the key space each level covers, top to bottom,
+in a window centered on the middle of the key space. $L_3$--$L_6$ hold 0.1, 0.9, 9 and
+90\% of the keys. Measured coverage is within 0.2\% of the target.}
+\label{tab:span}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Setting & $L_3$ & $L_4$ & $L_5$ & $L_6$ \\
+\midrule
+grow & 25\% & 50\% & 75\% & 100\% \\
+shrink & 100\% & 75\% & 50\% & 25\% \\
+equal & 100\% & 100\% & 100\% & 100\% \\
+peak & 50\% & 100\% & 100\% & 50\% \\
+hourglass & 100\% & 50\% & 50\% & 100\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All the methods assume that every level spans the key space. To test this assumption,
+we load the tree level by level. The keys of each level are uniform within a window of
+the key space, and each level is placed directly with \texttt{CompactFiles}, with auto
+compactions disabled. This gives the five layouts of Table~\ref{tab:span} with the same
+level sizes. Existing lookups are uniform over the keys. Zero-result lookups are uniform
+over the key space and skip any level whose files do not cover the key. Monkey receives
+the exact level sizes, so its bottom-up and top-down variants coincide.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_order}
+\vspace{-6mm}
+\caption{Key span of the levels (a, b; layouts in Table~\ref{tab:span}) and fill order
+(c, d), 12 bits-per-key. In (a, b) Monkey is computed from the exact level sizes and is
+drawn as Monkey-BU. (a, c) 2X memory, only zero-result lookups (log scale). (b, d) 1.25X
+memory, 60\% zero-result lookups (axis starts at 380K).}
+\label{fig:order}
+\end{figure*}
+
+\textbf{The layout changes zero-result costs by up to $5\times$.} With only zero-result
+lookups at 2X (Figure~\ref{fig:order}a), RocksDB's misses fall from 11.4K (equal) to 5.5K
+(shrink). Monkey's fall from 4.5K to 0.9K and Mnemosyne's from 3.3K to 0.8K. In the
+shrink layout, the last level, which has the most false positives in absolute terms,
+covers only a quarter of the key space, so three quarters of the zero-result lookups
+skip it. The layout matters most for the methods with the highest FPR: SHaMBa's misses
+fall from 157K to 73K. In this experiment, Mnemosyne is 11--27\% below Monkey at 12
+bits-per-key in all five layouts, while at 18 bits-per-key both are below 0.4K. We have
+not yet established whether this gap exceeds run-to-run variation.
+\expnote{Three runs of the key span experiment, and Mnemosyne's per-file bits-per-key
+per layout, to find out whether its file-level allocation reacts to the layout.}
+
+\textbf{A coverage-aware Monkey.} Eq.~\ref{eq:cost} shows what is missing from Monkey's
+model. A zero-result lookup probes level $i$ only with probability $p_i$, the fraction of
+the key space that level $i$ covers. Minimizing $\sum_i p_i\,\mathit{FPR}_i$ instead of
+$\sum_i \mathit{FPR}_i$ makes each level's FPR proportional to $n_i/p_i$: a level that
+covers little of the key space gets fewer bits. Computing $p_i$ needs only the file
+boundaries, which RocksDB keeps in memory, and no access statistics.
+\expnote{Implement the coverage-aware Monkey (one change in
+\texttt{solveMonkeyBitsPerKey}) and evaluate it on the five layouts and the three fill
+orders. It may capture most of what workload-aware allocation gains, at no runtime cost.}
+
+\textbf{With a tight cache, index misses decide again.} At 1.25X
+(Figure~\ref{fig:order}b), Monkey has the fewest misses in all five layouts (402--405K).
+Mnemosyne (419--426K) and Mnemosyne$^{+}$ (436--440K) have 13--21K and 23--32K index
+misses respectively, against under 1K for Monkey, although Monkey and Mnemosyne both
+start warm and have similar filter sizes. We do not yet know the cause.
+\authnote{Investigate why Mnemosyne evicts index blocks at 1.25X (per-file filter sizes?
+priority of its filter blocks?). This is the main open question of the paper.}
+
+%% -------------------------------------------------------------------------------------
+\subsection{Fill Order}
+\label{sec:res:fill}
+
+The controlled layouts are synthetic. To see which layouts real fill orders produce, we
+fill the database like db\_bench's fill benchmarks and then run the default read-only
+lookups: \texttt{fillseq} (keys inserted in order), \texttt{filluniquerandom} (every key
+once, in random order, our default) and \texttt{fillrandom} (random writes with
+overwrites). Since 2M random writes over 2M keys would leave only
+$2\text{M}(1-1/e)\approx 1.26$M distinct keys, our \texttt{fillrandom} analog interleaves
+the 2M inserts with $2\text{M}/(e-1)\approx 1.16$M overwrites, which reproduces db\_bench's
+ratio of overwrites to distinct keys while keeping 2M keys. Table~\ref{tab:fill} gives the
+part of the key space each level covers at the end of the run.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\caption{Part of the key space covered by the files of each level (RocksDB, after the
+lookups). \texttt{fillseq} levels are disjoint, from $L_6=[0,0.899]$ up to
+$L_3=[0.996,1.0]$.}
+\label{tab:fill}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Fill order & $L_3$ & $L_4$ & $L_5$ & $L_6$ & files \\
+\midrule
+fillseq & 0.4\% & 0.8\% & 8.9\% & 89.8\% & 2{,}085 \\
+filluniquerandom & 86.3\% & 21.0\% & 54.5\% & 99.9\% & 2{,}059 \\
+fillrandom & 3.4\% & 15.3\% & 61.3\% & 99.9\% & 2{,}179 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Random fills do not produce full-span levels.} Under both random orders, the
+smallest and largest keys of most levels span almost the whole key space (all but
+\texttt{fillrandom}'s $L_3$, which spans $[0.92,1]$). However,
+because compactions move key ranges down unevenly, the files of the upper levels cover
+only 3--86\% of it. The min--max span used to describe levels is misleading:
+coverage, which is what the fence pointers see, varies across levels and over time.
+\texttt{fillseq} is the extreme case. Trivial moves push each sorted batch down
+unchanged, so every level holds its own slice of the key space, and a zero-result lookup
+probes at most one level.
+
+\textbf{Effect on misses.} With only zero-result lookups at 2X
+(Figure~\ref{fig:order}c), \texttt{fillseq} has the fewest misses for every method:
+RocksDB 4.9K vs.\ 7.7--7.8K for the random fills, Monkey-BU 1.6K vs.\ 3.8--4.2K, and
+SHaMBa 45K vs.\ 95--104K. With disjoint levels, the per-level allocation hardly matters,
+yet Monkey and Mnemosyne still beat RocksDB by $3\times$. With a 1.25X budget
+(Figure~\ref{fig:order}d), \texttt{fillseq} no longer has the fewest misses. Its index
+misses are higher (RocksDB 17.1K vs.\ 13.6K) for reasons we have not identified, and
+Mnemosyne (440K) falls behind RocksDB (422K), as in \S\ref{sec:res:span}.
+\texttt{fillrandom} leaves obsolete versions and 6\% more metadata (11.3\,MB vs.\
+10.7\,MB). Compared to \texttt{filluniquerandom}, it changes misses by $-1$\% to $+5$\%,
+the most for SHaMBa and ElasticBF.
+\expnote{A time-ordered or ``mostly sequential'' fill (e.g., keys with a timestamp
+prefix and 10\% random inserts), which is common in practice and lies between fillseq
+and the random fills.}
+
+\takeaway{How the database was filled sets how much of the key space each level covers,
+and with it the cost of zero-result lookups, often more than the filter allocation does.
+Filter models should use the coverage of each level, not assume it is complete.}
+
+%% -------------------------------------------------------------------------------------
+\subsection{Range Queries and Writes}
+\label{sec:res:mixes}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_mixes}
+\vspace{-6mm}
+\caption{Misses relative to RocksDB, 12 bits-per-key, 2X memory. (a) Point lookups
+($Z=50\%$) mixed with 100-entry scans. (b) Normal ($\sigma=1$) reads (1/3 scans, 1/3
+existing, 1/3 zero-result) mixed with inserts; write-time misses not counted. \rerun}
+\label{fig:mixes}
+\end{figure}
+
+Figure~\ref{fig:mixes} adds range scans and writes. Scans do not use filters and read
+about 27 data blocks each, so the 0:100 mix has 26.5M misses. All methods are within
+2\% of RocksDB up to 80\% point lookups. Only with point lookups
+alone do ElasticBF and SHaMBa reach +10\% and +12\%. With writes, ElasticBF is 5--7\%
+above RocksDB at every ratio, because of its smaller block cache. The other methods are
+within 1.3\%. In this experiment, Monkey's bits-per-key come from the load phase, and
+levels created by later writes get no filter. This does not change the result at these
+write ratios.
+\expnote{A write-heavy mix with uniform lookups and a longer run, so that compactions
+rebuild most filters during the lookups (Mnemosyne's design point), measuring both
+lookup misses and compaction I/O.}
+
+%% -------------------------------------------------------------------------------------
+\subsection{Memory Actually Used by Filters}
+\label{sec:res:filtermem}
+
+The nominal bits-per-key is not what the filters use. Filters are rounded to cache lines
+per file, and level- and file-based allocations give non-integral bits-per-key. At a
+nominal 12, the filters on disk amount to 12.2 bits-per-key for RocksDB, 12.3 for SHaMBa,
+12.5--12.7 for Monkey-BU and Mnemosyne and 12.8--12.9 for Monkey-TD (+7\%). At a
+nominal 6, Monkey-TD reaches 6.8 (+13\%). ElasticBF's resident units match the budget (12.1), but its six
+units per segment take $6\times$ the filter space on disk (18.2\,MB). Our equal-memory
+rule charges these differences to the shared block cache, but a study that compares
+methods by nominal bits-per-key gives the level- and file-based methods up to 7\% more
+filter memory (13\% at 6 bits-per-key). \rerun
+
+%% -------------------------------------------------------------------------------------
+\subsection{End-to-End Latency and Throughput}
+\label{sec:res:e2e}
+
+\expnote{End-to-end runs on a fast and a slow SSD with direct I/O: lookup latency for the
+mixed workloads (the setup of the Mnemosyne paper's Figures 12--14, with all seven
+methods and bits-per-key from 2 to 12) and throughput over time for an insert-heavy
+workload (its Figure 11). We ran these with ElasticBF and SHaMBa before fixing our Monkey
+implementation and before moving to a single cache shard, so they must be rerun. They
+show whether miss counts predict latency, and what the CPU costs of statistics (Mnemosyne)
+and unit management (ElasticBF) are.}
+\expnote{YCSB workloads A--F at two scales with all methods (the Mnemosyne paper's
+Figures 15--16), to tie the findings to a standard benchmark.}

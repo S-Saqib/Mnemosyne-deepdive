@@ -1,0 +1,31 @@
+\section{Related Work}
+\label{sec:related}
+
+\textbf{Filter memory allocation in LSM-trees.} Monkey~\cite{dayan2017monkey,dayan2018tods}
+introduced level-aware allocation, and Dostoevsky~\cite{dayan2018dostoevsky} and the
+Wacky continuum~\cite{dayan2019wacky} generalized the cost model to other merge policies. ElasticBF~\cite{li2019elasticbf}
+adds hotness at segment granularity, SHaMBa~\cite{mun2022shamba} targets memory pressure
+with modular filters, and Mnemosyne~\cite{zhu2025mnemosyne} uses accurate per-file
+statistics. Modular filters were first used to cut filter CPU cost on fast
+devices~\cite{zhu2021reducing}. Our study evaluates these methods in one system and
+quantifies effects that are outside their cost models: index misses, cache state and
+level coverage.
+\authnote{Add the other per-file or learned filter allocation works the Mnemosyne paper
+compares against, and Chucky's~\cite{dayan2021chucky} single-filter design.}
+
+\textbf{Filter structures.} Range filters (SuRF~\cite{zhang2018surf},
+Rosetta~\cite{luo2020rosetta}) and more space-efficient point filters
+(Ribbon~\cite{dillinger2021ribbon}) change the bits-per-key-to-FPR curve, but not the
+allocation question we study. Our framework applies to them unchanged.
+
+\textbf{LSM tuning and design-space studies.} Endure~\cite{huynh2022endure} tunes LSM
+parameters under workload uncertainty. The analysis of the compaction design
+space~\cite{sarkar2021compaction} is, like this paper, an experimental study in a common
+code base. The survey by Luo and Carey~\cite{luo2020lsm} gives a broader view. We
+complement them with a study of filter allocation at equal total memory, with metadata
+misses counted.
+
+\textbf{Benchmarks.} db\_bench, YCSB~\cite{cooper2010ycsb} and KVBench~\cite{zhu2024kvbench}
+generate the workloads used in the literature. Production traces~\cite{cao2020rocksdb}
+characterize the key distributions and access skew of deployed RocksDB workloads. Our fill-order
+experiment connects db\_bench's fill benchmarks to the tree layouts they produce.

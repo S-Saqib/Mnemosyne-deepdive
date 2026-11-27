@@ -1,0 +1,15 @@
+\section{Conclusion}
+\label{sec:conclusion}
+
+We compared six Bloom filter memory allocation methods for LSM-trees in one RocksDB code
+base, at equal total memory, counting every block cache miss by block type. In most
+settings with a block cache of at least twice the metadata, the allocation method matters
+less than the run-to-run variation. Where it matters, at low bits-per-key or with mostly
+zero-result lookups, a level-aware allocation captures most of the gain. Workload-aware
+allocation needs lookups to be observed before filters are built. Hotness- and
+pressure-driven methods pay off only in their regimes. When metadata does not fit, index
+blocks, not filters, decide the outcome. The coverage of each level, which depends on the
+fill order, and the cache state at the start of measurement both affect results as much
+as the allocation does. We hope that our harness, the controlled layouts and the
+evaluation checklist will make future filter-tuning methods easier to compare.
+\authnote{Shorten if space is needed; add acknowledgments.}

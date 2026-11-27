@@ -91,7 +91,7 @@ void ingestWorkload(DB* db, const EmuEnv* _env, Options *op, const BlockBasedTab
 // generator (keys of [0-9A-Za-z], ordered by their first characters):
 //   "level span (<name>): L<i>=<entries>:<min>:<max>:<covered> ..." where covered is the
 //   sum of the key ranges of the files of the level
-void printLevelSpans(DB* db, const std::string& name, ofstream &of);
+void printLevelSpans(DB* db, const std::string& name, ofstream &of, const std::string& label = "level span");
 // block cache misses of the query phase, read from RocksDB's LOG
 struct RocksDBLogMisses {
   uint64_t data;

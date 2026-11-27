@@ -1994,6 +1994,8 @@ void printCacheStats(DB* db, const std::string& name, const QueryTracker* track,
      << " filter_required_bytes=" << filter_required_bytes
      << " filter_resident_bytes=" << filter_resident_bytes
      << " num_entries=" << num_entries << std::endl;
+  // the levels as the lookups left them (see printLevelSpans)
+  printLevelSpans(db, name, of, "final level span");
   of << "compactions settled (" << name << "): status=" << wait_status.ToString()
      << " wait_ms=" << wait_ms
      << " sst_files_before=" << sst_files_before << " sst_files_after=" << props.size()
@@ -2124,10 +2126,10 @@ static double keyFraction(const std::string& key) {
   return fraction;
 }
 
-void printLevelSpans(DB* db, const std::string& name, ofstream &of) {
+void printLevelSpans(DB* db, const std::string& name, ofstream &of, const std::string& label) {
   ColumnFamilyMetaData meta;
   db->GetColumnFamilyMetaData(&meta);
-  of << "level span (" << name << "):";
+  of << label << " (" << name << "):";
   for (const auto& level : meta.levels) {
     if (level.files.empty()) continue;
     double lo = 1, hi = 0, covered = 0;

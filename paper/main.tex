@@ -1,0 +1,114 @@
+%% PVLDB Experiments, Analyses & Benchmarks (EA&B) paper.
+%% Template: the PVLDB LaTeX template (acmart, sigconf, nonacm). On Overleaf, upload
+%% this folder as a project (or use the "PVLDB" template and replace main.tex). The
+%% blocks marked "VLDB block" come from the official template and must not be changed.
+\documentclass[sigconf, nonacm]{acmart}
+
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{xspace}
+\usepackage{amsmath}
+\usepackage{enumitem}
+\setlist{leftmargin=*,itemsep=1pt,topsep=2pt}
+
+%% ---------------------------------------------------------------------------------
+%% Draft notes. \showtodosfalse hides every note (to check the page count).
+\newif\ifshowtodos
+\showtodostrue
+%% \expnote: an experiment we still need for the paper to be complete
+\newcommand{\expnote}[1]{\ifshowtodos{\color{red!70!black}\sffamily\footnotesize[\textbf{Exp.\ TODO:} #1]}\fi}
+%% \authnote: something an author must check or decide
+\newcommand{\authnote}[1]{\ifshowtodos{\color{blue!60!black}\sffamily\footnotesize[\textbf{Note:} #1]}\fi}
+%% \rerun: a result that predates the single-shard block cache and must be rerun
+\newcommand{\rerun}{\ifshowtodos{\color{orange!80!black}\sffamily\footnotesize[\textbf{Rerun:} pre-single-shard result]}\fi}
+
+%% names
+\newcommand{\rdb}{RocksDB\xspace}
+\newcommand{\mkbu}{Monkey-BU\xspace}
+\newcommand{\mktd}{Monkey-TD\xspace}
+\newcommand{\mn}{Mnemosyne\xspace}
+\newcommand{\mnp}{Mnemosyne$^{+}$\xspace}
+\newcommand{\ebf}{ElasticBF\xspace}
+\newcommand{\shamba}{SHaMBa\xspace}
+\newcommand{\Z}{$Z$\xspace}
+\newcommand{\takeaway}[1]{\smallskip\noindent\fbox{\parbox{\dimexpr\linewidth-2\fboxsep-2\fboxrule}{\small\textbf{Takeaway.} #1}}\smallskip}
+
+\AtBeginDocument{\providecommand\BibTeX{{Bib\TeX}}}
+
+%% VLDB values: set by the PVLDB editors after acceptance
+\newcommand\vldbdoi{XX.XX/XXX.XX}
+\newcommand\vldbpages{XXX-XXX}
+\newcommand\vldbvolume{19}
+\newcommand\vldbissue{1}
+\newcommand\vldbyear{2026}
+\newcommand\vldbauthors{\authors}
+\newcommand\vldbtitle{\shorttitle}
+%% artifact URL: the anonymized repository with the code, workloads and scripts
+\newcommand\vldbavailabilityurl{URL_TO_YOUR_ARTIFACTS}
+\newcommand\vldbpagestyle{plain}
+
+\begin{document}
+\title{Where Do the Bits Go? An Experimental Analysis of Bloom Filter Memory Allocation in LSM-Trees}
+
+%% TODO(authors): authors and affiliations
+\author{Author One}
+\affiliation{%
+  \institution{Institution}
+  \city{City}
+  \country{Country}
+}
+\email{author.one@example.org}
+
+\author{Author Two}
+\affiliation{%
+  \institution{Institution}
+  \city{City}
+  \country{Country}
+}
+\email{author.two@example.org}
+
+\begin{abstract}
+\input{sections/abstract}
+\end{abstract}
+
+\maketitle
+
+%%% do not modify the following VLDB block %%
+%%% VLDB block start %%%
+\pagestyle{\vldbpagestyle}
+\begingroup\small\noindent\raggedright\textbf{PVLDB Reference Format:}\\
+\vldbauthors. \vldbtitle. PVLDB, \vldbvolume(\vldbissue): \vldbpages, \vldbyear.\\
+\href{https://doi.org/\vldbdoi}{doi:\vldbdoi}
+\endgroup
+\begingroup
+\renewcommand\thefootnote{}\footnote{\noindent
+This work is licensed under the Creative Commons BY-NC-ND 4.0 International License. Visit \url{https://creativecommons.org/licenses/by-nc-nd/4.0/} to view a copy of this license. For any use beyond those covered by this license, obtain permission by emailing \href{mailto:info@vldb.org}{info@vldb.org}. Copyright is held by the owner/author(s). Publication rights licensed to the VLDB Endowment. \\
+\raggedright Proceedings of the VLDB Endowment, Vol. \vldbvolume, No. \vldbissue\ %
+ISSN 2150-8097. \\
+\href{https://doi.org/\vldbdoi}{doi:\vldbdoi} \\
+}\addtocounter{footnote}{-1}\endgroup
+%%% VLDB block end %%%
+
+%%% do not modify the following VLDB block %%
+%%% VLDB block start %%%
+\ifdefempty{\vldbavailabilityurl}{}{
+\vspace{.3cm}
+\begingroup\small\noindent\raggedright\textbf{PVLDB Artifact Availability:}\\
+The source code, data, and/or other artifacts have been made available at \url{\vldbavailabilityurl}.
+\endgroup
+}
+%%% VLDB block end %%%
+
+\input{sections/introduction}
+\input{sections/background}
+\input{sections/methodology}
+\input{sections/results}
+\input{sections/lessons}
+\input{sections/related}
+\input{sections/conclusion}
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}

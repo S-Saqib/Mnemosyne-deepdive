@@ -1,0 +1,108 @@
+\section{Background and Methods Under Test}
+\label{sec:background}
+
+\subsection{Point Lookups in a Leveled LSM-Tree}
+\label{sec:bg:lookup}
+
+We consider RocksDB's leveled LSM-tree with size ratio $T$. Writes go to a memtable,
+which is flushed as an SST file to $L_0$. Compactions merge files into the levels
+$L_1,\dots,L_{L}$, where each level is $T$ times larger than the previous one and is
+one sorted run split into files. With \emph{dynamic level sizing}
+(\texttt{level\_compaction\_dynamic\_level\_bytes}, the RocksDB default since 8.4), data
+is placed bottom-up. The last level holds about $(T-1)/T$ of the entries, and with our
+defaults (\S\ref{sec:method}) a 2\,GB database occupies $L_3$--$L_6$.
+
+Each SST file has data blocks (4\,KB by default), an index block with one separator key
+per data block, and a filter block. A point lookup on key $k$ proceeds level by level.
+Within a level, RocksDB uses the smallest and largest key of every file (the
+\emph{file-level fence pointers}) to find the one file whose range contains $k$. If no
+file does, the level is skipped at no I/O cost. Otherwise the lookup probes that file's
+filter. If the filter answers positive, it reads the index block and then one data block.
+A positive answer for a key that is not in the file is a \emph{false positive} (FP) and
+costs one wasted data block read. We enable \texttt{cache\_index\_and\_filter\_blocks},
+so index and filter blocks live in the block cache together with data blocks, and every
+access to them can miss.
+
+For a lookup on key $k$, the number of data blocks read is
+\begin{equation}
+\label{eq:cost}
+\mathit{IO}(k) \;=\; \mathbf{1}[k \text{ exists}] \;+\; \sum_{i} \mathbf{1}\big[k \in \mathit{range}_i\big]\cdot \mathit{FPR}_i,
+\end{equation}
+summed over the levels $i$ that the lookup probes without finding $k$. Here
+$\mathit{range}_i$ is the union of the key ranges of the files of level $i$. The first
+term is unavoidable unless the block is cached. Filter tuning only targets the second
+term, while index and filter blocks that miss in the cache add further I/O. Monkey's
+analysis~\cite{dayan2017monkey} and the other methods below assume
+$\mathbf{1}[k\in\mathit{range}_i]=1$ for every level: every level spans the key space.
+\S\ref{sec:res:span} and \S\ref{sec:res:fill} test this assumption.
+
+\subsection{Filter Memory Allocation Methods}
+\label{sec:bg:methods}
+
+Table~\ref{tab:methods} summarizes the methods we compare. All except ElasticBF use
+RocksDB's cache-local Bloom filter (FastLocalBloom). With $b$ bits-per-key, its FPR is
+about $e^{-b\ln^2 2}$.
+
+\textbf{RocksDB (uniform).} Every file gets $b$ bits-per-key. This is the baseline.
+
+\textbf{Monkey}~\cite{dayan2017monkey,dayan2018tods} minimizes $\sum_i \mathit{FPR}_i$
+subject to $\sum_i n_i b_i = b\sum_i n_i$, where $n_i$ is the number of entries in level
+$i$. At the optimum, each level's FPR is proportional to its number of entries:
+$\mathit{FPR}_i=\lambda n_i/\ln^2 2$, that is,
+$b_i = -\ln(\lambda n_i/\ln^2 2)/\ln^2 2$, with $\lambda$ set so that the levels use the
+whole budget. A level $T$ times smaller thus gets $\ln T/\ln^2 2 \approx 4.8$ more
+bits-per-key. With $b=12$ and our dynamically sized tree, Monkey assigns 25.6, 21.1, 16.3
+and 11.5 bits-per-key to $L_3$--$L_6$. Monkey needs only the level sizes, which we take
+from the database after loading. We run it with two level constructions:
+\emph{Monkey-BU} with dynamic (bottom-up) level sizing, and \emph{Monkey-TD} with
+top-down level sizing from $L_1$, which yields more levels and more files.
+
+\textbf{Mnemosyne}~\cite{zhu2025mnemosyne} allocates bits-per-key per file. It keeps
+accurate per-file counts of point lookups and of lookups that found a key, and whenever
+a flush or compaction writes a file, it gives the file the bits-per-key that minimize the
+expected number of wasted I/Os given those statistics. Files that are rarely probed may
+get no filter. Allocation happens only when filters are \emph{built}, so the statistics
+can only act on files written after the lookups that produced them.
+\textbf{Mnemosyne$^{+}$} also keeps a small per-file window of recent point-read counters
+(16 entries per file in our runs) to estimate access rates more precisely. The memory of
+these windows is charged to its budget.
+\authnote{Check that this description of Mnemosyne$^{+}$ matches the Mnemosyne paper's
+wording.}
+
+\textbf{ElasticBF}~\cite{li2019elasticbf} divides each file into segments (256\,KB here)
+and builds $n=6$ independent filter units per segment, each with $b$ bits-per-key. One
+unit per segment is loaded by default. On each access, a multi-queue with an expiry time
+decides whether to load another unit for a hot segment, taking memory from expired
+segments. Units live outside the block cache, and unit loads count as I/O. There is no
+public code, so we re-implemented ElasticBF from the paper. Our implementation's
+documentation lists every assumption we made, for example how compaction outputs inherit
+hotness.
+
+\textbf{SHaMBa}~\cite{mun2022shamba} splits each file's filter into equal modules (two
+modules of $b/2$ bits-per-key here). The modules are cached in the block cache, the
+first one with high priority. With the default skip policy \emph{P}, a lookup probes only
+the first module when the expected benefit of the second one,
+$\beta(1-\alpha)(\mathit{FPR}_1-\mathit{FPR}_{12})$, is below a threshold (0.02). Here
+$\alpha$ is the fraction of the file's reads that found the key and $\beta$ is the file's
+share of all lookups. We ported SHaMBa from its public RocksDB~6.19 code base.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\caption{Methods under test. ``Out of cache'' is memory a method keeps outside the
+block cache; it is subtracted from that method's block cache.}
+\label{tab:methods}
+\begin{tabular}{@{}lllll@{}}
+\toprule
+Method & Granularity & Input & Decided & Out of cache \\
+\midrule
+RocksDB & global & -- & -- & -- \\
+Monkey-BU/TD & level & level sizes & load & -- \\
+Mnemosyne & file & access stats & file build & -- \\
+Mnemosyne$^{+}$ & file & + read windows & file build & windows \\
+ElasticBF & segment & hotness & each lookup & units, metadata \\
+SHaMBa & module & utility & each lookup & -- \\
+\bottomrule
+\end{tabular}
+\end{table}

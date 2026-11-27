@@ -1,0 +1,94 @@
+\section{Introduction}
+\label{sec:intro}
+
+Log-structured merge (LSM) trees~\cite{oneil1996lsm,luo2020lsm} are the storage layer of
+key-value stores such as RocksDB~\cite{dong2021rocksdb}, LevelDB, Cassandra and HBase.
+Each sorted run is split into immutable SST files. A point lookup checks the files of
+every level whose key range contains the searched key, and a Bloom filter~\cite{bloom1970}
+on each file lets the lookup skip files that do not contain the key. Filters therefore
+trade memory for I/O. Every bit-per-key spent on filters lowers the false-positive rate
+(FPR) of the files that receive it, but it takes memory that could otherwise cache index
+and data blocks.
+
+\textbf{A decade of filter-tuning methods.}
+The default in RocksDB is to give every file the same number of bits-per-key. Monkey~\cite{dayan2017monkey,dayan2018tods}
+showed that this is suboptimal. The levels of a leveled LSM-tree grow exponentially in
+size, so moving bits from the large last level to the small upper levels lowers the sum
+of FPRs, and with it the expected number of wasted I/Os, at the same memory. Monkey
+allocates by level from the tree's shape alone. Later work made the allocation
+workload-aware. ElasticBF~\cite{li2019elasticbf} splits filters into small units and loads
+more units for hot segments at run time. SHaMBa~\cite{mun2022shamba} splits each filter
+into modules and lets lookups skip modules of filters that have not been useful, which
+targets memory pressure. Most recently, Mnemosyne~\cite{zhu2025mnemosyne} collects accurate
+per-file access statistics and allocates bits-per-key per file, with a variant
+(Mnemosyne$^{+}$) that also tracks recent point reads.
+
+\textbf{The comparison problem.}
+Each of these papers was evaluated in its own code base and with its own assumptions.
+Some count filter memory as part of the block cache and some keep filters outside of it.
+Some report FPR, some read bytes and some latency. Each uses its own workload and tree
+shape, and assumes, explicitly or not, that every level spans the whole key range. A
+practitioner who wants to know which method to deploy, or a researcher who designs the
+next one, cannot answer basic questions from the literature. Does workload awareness pay
+off over a level-aware allocation that needs no statistics? Under which memory budgets do
+filters matter at all, compared to index blocks? How do SST file size and block size
+change the answer? And does the answer depend on how the database was filled?
+
+\textbf{This paper.}
+We answer these questions with an experimental study of six filter memory allocation
+methods (seven configurations), all implemented in the same RocksDB~8.9.1 code base and
+run on the same workloads at equal total memory. We make three methodological choices
+that set this study apart:
+\begin{itemize}
+\item \emph{Equal total memory.} Each method gets a memory budget that is a multiple of
+the index and filter size of RocksDB in the same configuration, measured on the files.
+Anything a method keeps outside the block cache, such as filter units, per-segment
+metadata or access statistics, is subtracted from its block cache.
+\item \emph{I/O by block type.} We count block cache misses and split them into data,
+index and filter blocks. This shows whether a method saves I/O by avoiding
+false-positive data reads or loses it by evicting metadata.
+\item \emph{Controlled tree layouts.} Besides the usual random-order load, we build
+trees in which each level covers a chosen part of the key range, and trees filled the way
+db\_bench's \texttt{fillseq}, \texttt{filluniquerandom} and \texttt{fillrandom}
+benchmarks fill them. This tests the assumption, shared by every method, that every
+level spans the whole key range.
+\end{itemize}
+
+\textbf{Contributions and findings.}
+We make the following contributions.
+\begin{enumerate}
+\item A common implementation and harness for RocksDB, Monkey (bottom-up and top-down
+level construction), Mnemosyne, Mnemosyne$^{+}$, ElasticBF and SHaMBa, with an
+equal-memory rule and per-block-type miss accounting (\S\ref{sec:method}).
+\item Ten experiment families covering the lookup mix and bits-per-key, lookup skew, the
+memory budget, SST and block size, the key span of levels, the fill order, and range and
+write mixes (\S\ref{sec:results}).
+\item The following findings, among others:
+\begin{enumerate}[label=(F\arabic*),leftmargin=2.2em]
+\item With a block cache twice the size of the metadata and 12 or more bits-per-key, the
+data blocks that existing lookups must read make up at least 94\% of all misses whenever
+at least 20\% of lookups find their key. Filter tuning matters only for
+zero-result-heavy workloads or low bits-per-key (\S\ref{sec:res:baseline}).
+\item Level-aware allocation (Monkey) removes 24--60\% of false-positive reads. Per-file,
+workload-aware allocation (Mnemosyne) matches it but does not beat it when filters are
+built before any lookup is seen (\S\ref{sec:res:baseline}, \S\ref{sec:res:mnemosyne}).
+\item ElasticBF and SHaMBa help only in their target regimes: low bits-per-key with skew,
+or memory pressure. Elsewhere they add up to 44\% more misses (\S\ref{sec:res:baseline},
+\S\ref{sec:res:skew}, \S\ref{sec:res:memory}).
+\item Under a tight budget, small SST files or large data blocks, index blocks, not
+filters, cause most avoidable misses. Method rankings then follow the memory footprint of
+each method, not the quality of its allocation (\S\ref{sec:res:memory}, \S\ref{sec:res:layout}).
+\item The share of the key space each level covers changes zero-result lookup costs by
+up to $5\times$ for the same allocation. Real fill orders produce such layouts: even
+random insertion leaves upper levels covering 3--86\% of the key space
+(\S\ref{sec:res:span}, \S\ref{sec:res:fill}).
+\item Whether a method's block cache is still warm from loading the database or starts
+empty can change its misses by up to 33\%. This is enough to reverse rankings
+(\S\ref{sec:res:warm}).
+\end{enumerate}
+\item Recommendations for practitioners and a checklist for evaluating filter-tuning
+methods (\S\ref{sec:lessons}).
+\end{enumerate}
+
+\authnote{Once the end-to-end SSD runs (\S\ref{sec:res:e2e}) are redone, add one sentence
+here on whether the miss counts translate into latency.}

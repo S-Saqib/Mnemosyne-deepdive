@@ -1,0 +1,27 @@
+LSM-tree key-value stores attach a Bloom filter to every sorted file. Over the past decade,
+several methods have proposed allocating the filter memory more effectively. Some
+allocate per level according to the tree's shape (Monkey), some according to the observed
+workload at file granularity (Mnemosyne), and some adapt at run time to hotness or
+memory pressure (ElasticBF, SHaMBa). Each method was evaluated in its own system, with its
+own memory accounting and its own workloads, so their results cannot be compared directly.
+We implement all of them in one RocksDB code base and compare them at equal total memory.
+That memory includes everything a method keeps outside the block cache. We count every
+block cache miss and separate data, index and filter blocks. We vary ten factors: the
+lookup mix, bits-per-key, lookup skew, the memory budget, the SST file size, the data
+block size, the key range covered by each level, the order in which the database is
+filled, and range and write mixes.
+
+With a block cache twice the size of the index and filter blocks and at least 12
+bits-per-key, level- and file-aware allocations change total misses by about 3\% or less
+relative to RocksDB unless nearly all lookups find no key. At 6 bits-per-key, allocating more bits to the upper levels saves
+7--29\% of the misses as zero-result lookups grow from 60\% to 100\%. It removes 24--60\%
+of false-positive reads, whether the allocation is per level or per file. When filters are
+built before any lookup is observed, as after a bulk load, workload-aware allocation
+behaves like Monkey. Methods designed for hot data or memory pressure pay off only in
+those regimes and cost up to 44\% more misses elsewhere. Small SST files, large data
+blocks and a tight memory budget all make index blocks, not filters, the main source of
+avoidable misses. The key range covered by each level depends on how the database was
+filled and changes the cost of zero-result lookups by up to $5\times$. Finally, the state
+of the block cache when measurement starts can change results by up to 33\% and must be
+controlled. We end with recommendations for practitioners and for the evaluation of future
+filter-tuning methods.
