@@ -36,6 +36,8 @@ std::string query_statsPath = "./dump_query_stats.txt";
 QueryTracker global_query_tracker;
 QueryTracker global_monkey_bottom_up_query_tracker;
 QueryTracker global_monkey_top_down_query_tracker;
+QueryTracker global_monkey_coverage_query_tracker;
+QueryTracker global_partitioned_query_tracker;
 QueryTracker global_mnemosyne_query_tracker;
 QueryTracker global_mnemosyne_plus_query_tracker;
 QueryTracker global_elasticbf_query_tracker;
@@ -147,6 +149,9 @@ int runExperiments(EmuEnv* _env) {
   // parsing workload, already saved in some files, into memory for later use
   loadWorkload(&ingestion_wd);
   loadWorkload(&query_wd);
+  // lookups that every method runs before its query phase (--warmup_qwp), not measured
+  WorkloadDescriptor warmup_wd(_env->warmup_wpath.empty() ? _env->query_wpath : _env->warmup_wpath);
+  if (!_env->warmup_wpath.empty()) loadWorkload(&warmup_wd);
       
   uint64_t bloom_false_positives;
   
@@ -179,6 +184,96 @@ int runExperiments(EmuEnv* _env) {
     QueryTracker *ingestion_query_track = new QueryTracker();   // stats tracker for each run
     options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
 
+    // Run by every method right before its query phase (and before its counters are
+    // reset): the warm-up lookups (--warmup_qwp), the rebuild of every filter
+    // (--rebuild_filters), and, unless --keep_load_cache, an empty block cache, so that
+    // every method starts the query phase from the same cache state.
+    auto prepare_query_phase = [&](DB*& pdb, Options& popt, BlockBasedTableOptions& ptopt, const std::string& pname) {
+      if (!_env->warmup_wpath.empty()) {
+        QueryTracker *warmup_track = new QueryTracker();
+        std::cout << "Warm-up lookups with " << pname << "..." << std::endl;
+        runWorkload(pdb, _env, &popt, &ptopt, &write_options, &read_options, &flush_options, &env_options, &warmup_wd, warmup_track, running_stats_of);
+        running_stats_of << "warm-up (" << pname << "): " << warmup_track->total_completed << " operations" << std::endl;
+        delete warmup_track;
+      }
+      if (_env->rebuild_filters) {
+        Status rs = rewriteLevelsInPlace(pdb, popt, running_stats_of, pname);
+        if (!rs.ok()) {
+          std::cerr << "rebuild of the filters of " << pname << " failed: " << rs.ToString() << std::endl;
+          exit(1);
+        }
+        printLevelBitsPerKey(pdb, pname + " after rebuild", running_stats_of);
+      }
+      printCacheContent(pdb, pname, running_stats_of, "cache at query start");
+      if (!_env->keep_load_cache) {
+        const BlockBasedTableOptions* t = pdb->GetOptions().table_factory->GetOptions<BlockBasedTableOptions>();
+        if (t && t->block_cache) t->block_cache->EraseUnRefEntries();
+        printCacheContent(pdb, pname, running_stats_of, "cache after emptying");
+      }
+    };
+    // each method's database is destroyed after its run unless --keep_dbs
+    auto drop_db = [&](const std::string& dbpath) {
+      if (_env->keep_dbs) return;
+      Status ds = DestroyDB(dbpath, options);
+      if (!ds.ok()) running_stats_of << "destroy " << dbpath << ": " << ds.ToString() << std::endl;
+    };
+
+    // RocksDB with partitioned index and filters (--partitioned): RocksDB's own way to
+    // keep only a small top-level index per file in memory (pinned), the partitions
+    // being cached like the other blocks
+    auto run_partitioned = [&]() {
+      if (!_env->run_partitioned) return;
+      const std::string name = "rocksdb-partitioned";
+      Options popt = options;
+      BlockBasedTableOptions ptopt = table_options;
+      ptopt.index_type = BlockBasedTableOptions::IndexType::kTwoLevelIndexSearch;
+      ptopt.partition_filters = true;
+      ptopt.metadata_block_size = 4096;
+      ptopt.pin_top_level_index_and_filter = true;
+      ptopt.cache_index_and_filter_blocks_with_high_priority = true;
+      if (_env->block_cache_capacity != 0) {
+        ptopt.block_cache = NewLRUCache((uint64_t)_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
+      }
+      popt.create_if_missing = true;
+      popt.table_factory.reset(NewBlockBasedTableFactory(ptopt));
+      popt.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
+      DB* pdb = nullptr;
+      Status ps = DB::Open(popt, _env->path + "-" + name, &pdb);
+      if (!ps.ok()) { std::cerr << ps.ToString() << std::endl; exit(1); }
+      QueryTracker *ingest_track = new QueryTracker();
+      std::cout << "Ingesting workload (purely inserts) with " << name << "..." << std::endl;
+      ingestWorkload(pdb, _env, &popt, &ptopt, &write_options, &read_options, &flush_options, &env_options, &ingestion_wd, ingest_track, running_stats_of);
+      if (!_env->layout_entries.empty()) printLevelSpans(pdb, name, running_stats_of);
+      delete ingest_track;
+      ps = ReopenDB(pdb, popt, flush_options);
+      prepare_query_phase(pdb, popt, ptopt, name);
+      get_iostats_context()->Reset();
+      get_perf_context()->Reset();
+      get_perf_context()->ClearPerLevelPerfContext();
+      get_perf_context()->EnablePerLevelPerfContext();
+      SetPerfLevel(rocksdb::PerfLevel::kEnableTime);
+      pdb->GetOptions().statistics->Reset();
+      QueryTracker *ptrack = new QueryTracker();
+      std::cout << "Executing workload (containing mixed operations) with " << name << "..." << std::endl;
+      runWorkload(pdb, _env, &popt, &ptopt, &write_options, &read_options, &flush_options, &env_options, &query_wd, ptrack, running_stats_of);
+      SetPerfLevel(kDisable);
+      populateQueryTracker(ptrack, pdb, ptopt, _env, running_stats_of);
+      dumpStats(&global_partitioned_query_tracker, ptrack);
+      const uint64_t pfp = ptrack->bloom_sst_hit_count - ptrack->bloom_sst_true_positive_count;
+      running_stats_of << "accessed data blocks (" << name << "): " << ptrack->data_block_read_count << std::endl;
+      running_stats_of << "read bytes (" << name << "): " << ptrack->bytes_read << std::endl;
+      running_stats_of << "overall false positives (" << name << "): " << pfp << std::endl;
+      printMissStats(pdb, name, ptrack, 0, running_stats_of);
+      if (ptrack->point_lookups_completed + ptrack->zero_point_lookups_completed > 0) {
+        running_stats_of << std::fixed << std::setprecision(6) << "point query latency (" << name << "): " << static_cast<double>(ptrack->point_lookups_cost +
+          ptrack->zero_point_lookups_cost)/(ptrack->point_lookups_completed + ptrack->zero_point_lookups_completed)/1000000 << " (ms/query)" << std::endl;
+      }
+      delete ptrack;
+      get_perf_context()->ClearPerLevelPerfContext();
+      CloseDB(pdb, flush_options);
+      drop_db(_env->path + "-" + name);
+    };
+
     auto run_monkey = [&]() {
     if (_env->run_monkey) {
       // Monkey derives the bits-per-key of each level from the expected number of entries (same estimation as runtime_tput_exp)
@@ -192,10 +287,17 @@ int runExperiments(EmuEnv* _env) {
       // with --layout_entries the levels are known exactly, so bottom-up and top-down are
       // the same Monkey: it runs once, as "monkey"
       const bool layout = !_env->layout_entries.empty();
-      std::vector<bool> fill_orders = layout ? std::vector<bool>{true} : std::vector<bool>{true, false};
-      for (bool bottom_up : fill_orders) {
-        std::string name = layout ? "monkey" : (bottom_up ? "monkey-bottom-up" : "monkey-top-down");
-        QueryTracker *global_monkey_query_tracker = bottom_up ? &global_monkey_bottom_up_query_tracker : &global_monkey_top_down_query_tracker;
+      // (bottom-up, coverage-aware): Monkey-BU and Monkey-TD, or Monkey alone with a layout,
+      // and the coverage-aware Monkey (bottom-up) with --monkey_coverage
+      std::vector<std::pair<bool, bool>> variants = layout ? std::vector<std::pair<bool, bool>>{{true, false}}
+          : std::vector<std::pair<bool, bool>>{{true, false}, {false, false}};
+      if (_env->run_monkey_coverage) variants.push_back({true, true});
+      for (const auto& variant : variants) {
+        const bool bottom_up = variant.first;
+        const bool coverage = variant.second;
+        std::string name = coverage ? "monkey-coverage" : (layout ? "monkey" : (bottom_up ? "monkey-bottom-up" : "monkey-top-down"));
+        QueryTracker *global_monkey_query_tracker = coverage ? &global_monkey_coverage_query_tracker :
+            (bottom_up ? &global_monkey_bottom_up_query_tracker : &global_monkey_top_down_query_tracker);
 
         if (_env->block_cache_capacity == 0) {
           ;// do nothing
@@ -240,6 +342,29 @@ int runExperiments(EmuEnv* _env) {
           s = ReopenDB(db_monkey, options, flush_options);
           if (!s.ok()) std::cerr << s.ToString() << std::endl;
         }
+        if (coverage) {
+          // Monkey weighted by the part of the key space each level covers (a lookup probes
+          // a level only if a file of the level covers its key), computed from the levels
+          // as loaded; every level is then rewritten in place so that its filters get the
+          // new bits-per-key
+          std::vector<double> cov = levelCoverage(db_monkey);
+          std::vector<double> ent = levelEntries(db_monkey);
+          cov.resize(_env->num_levels, 0.0);
+          ent.resize(_env->num_levels, 0.0);
+          std::vector<double> cov_bpk(_env->num_levels, _env->bits_per_key);
+          solveWeightedMonkeyBitsPerKey(ent, cov, _env->bits_per_key, &cov_bpk, "Coverage-aware Monkey levels:", running_stats_of);
+          table_options.naive_monkey_bpk_list = cov_bpk;
+          options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+          s = ReopenDB(db_monkey, options, flush_options);
+          if (!s.ok()) std::cerr << s.ToString() << std::endl;
+          s = rewriteLevelsInPlace(db_monkey, options, running_stats_of, name);
+          if (!s.ok()) {
+            std::cerr << "rewrite of " << name << " failed: " << s.ToString() << std::endl;
+            exit(1);
+          }
+          printLevelBitsPerKey(db_monkey, name + " after rewrite", running_stats_of);
+        }
+        prepare_query_phase(db_monkey, options, table_options, name);
         get_iostats_context()->Reset();
         get_perf_context()->Reset();
         SetPerfLevel(rocksdb::PerfLevel::kEnableTime);
@@ -281,6 +406,7 @@ int runExperiments(EmuEnv* _env) {
         ingestion_query_track = NULL;
         get_perf_context()->ClearPerLevelPerfContext();
         CloseDB(db_monkey, flush_options);
+        drop_db(_env->path + "-" + name);
       }
       options.level_compaction_dynamic_level_bytes = _env->level_compaction_dynamic_level_bytes;
     }
@@ -349,6 +475,7 @@ int runExperiments(EmuEnv* _env) {
       assert(s.ok());
     }
 
+    prepare_query_phase(db, options, table_options, "rocksdb");
     get_perf_context()->Reset();
     get_iostats_context()->Reset();
     db->GetOptions().statistics->Reset();
@@ -403,10 +530,13 @@ int runExperiments(EmuEnv* _env) {
     ReopenDB(db, options, flush_options);
     get_perf_context()->ClearPerLevelPerfContext();
     CloseDB(db, flush_options);
+    drop_db(_env->path);
 
+    run_partitioned();
     run_monkey();
 
 
+    if (!_env->skip_mnemosyne) {
     if (_env->block_cache_capacity == 0) {
       ;// do nothing
     } else {
@@ -438,6 +568,7 @@ int runExperiments(EmuEnv* _env) {
       exit(1);
     }
     if (!s.ok()) std::cerr << s.ToString() << std::endl;
+    prepare_query_phase(db_mnemosyne, options, table_options, "mnemosyne");
     get_iostats_context()->Reset();
     get_perf_context()->Reset();
     SetPerfLevel(rocksdb::PerfLevel::kEnableTime);
@@ -487,6 +618,7 @@ int runExperiments(EmuEnv* _env) {
     delete ingestion_query_track;
     ingestion_query_track = NULL;
     CloseDB(db_mnemosyne, flush_options);
+    drop_db(_env->path + "-mnemosyne");
 
     if (_env->block_cache_capacity == 0) {
       ;// do nothing
@@ -511,6 +643,7 @@ int runExperiments(EmuEnv* _env) {
     //runWorkload(db_mnemosyne_plus, _env, &options, &table_options, &write_options, &read_options, &flush_options, &env_options, &ingestion_wd, ingestion_query_track);
     //s = ReopenDB(db_mnemosyne_plus, options, flush_options);
     if (!s.ok()) std::cerr << s.ToString() << std::endl;
+    prepare_query_phase(db_mnemosyne_plus, options, table_options, "mnemosyne-plus");
     get_iostats_context()->Reset();
     get_perf_context()->Reset();
     get_perf_context()->ClearPerLevelPerfContext();
@@ -559,6 +692,8 @@ int runExperiments(EmuEnv* _env) {
     delete mnemosyne_plus_query_track;
 
     CloseDB(db_mnemosyne_plus, flush_options);
+    drop_db(_env->path + "-mnemosyne-plus");
+    }  // !skip_mnemosyne
 
     // ------------------------------------------------------------------
     // ElasticBF (Li et al., USENIX ATC'19). The database has to be ingested
@@ -610,6 +745,8 @@ int runExperiments(EmuEnv* _env) {
       s = DB::Open(ebf_options, _env->path + "-elasticbf", &db_elasticbf);
       if (!s.ok()) std::cerr << s.ToString() << std::endl;
       assert(s.ok());
+      prepare_query_phase(db_elasticbf, ebf_options, ebf_table_options, "elasticbf");
+      db_elasticbf->GetOptions().statistics->Reset();
       ResetElasticBFCounters(ebf_options.table_factory.get());
       get_iostats_context()->Reset();
       get_perf_context()->Reset();
@@ -665,6 +802,7 @@ int runExperiments(EmuEnv* _env) {
       printElasticBFStats(ebf_options, running_stats_of);
       delete elasticbf_query_track;
       CloseDB(db_elasticbf, flush_options);
+      drop_db(_env->path + "-elasticbf");
     }
 
     // ------------------------------------------------------------------
@@ -692,6 +830,7 @@ int runExperiments(EmuEnv* _env) {
       if (!_env->layout_entries.empty()) printLevelSpans(db_shamba, "shamba", running_stats_of);
       s = ReopenDB(db_shamba, shamba_options, flush_options);
       if (!s.ok()) std::cerr << s.ToString() << std::endl;
+      prepare_query_phase(db_shamba, shamba_options, shamba_table_options, "shamba");
       get_iostats_context()->Reset();
       get_perf_context()->Reset();
       get_perf_context()->ClearPerLevelPerfContext();
@@ -736,6 +875,7 @@ int runExperiments(EmuEnv* _env) {
       ingestion_query_track = NULL;
       get_perf_context()->ClearPerLevelPerfContext();
       CloseDB(db_shamba, flush_options);
+      drop_db(_env->path + "-shamba");
     }
 
     running_stats_of << "End of experiment run: " << i+1 << std::endl;
@@ -809,6 +949,13 @@ int parse_arguments2(int argc, char *argv[], EmuEnv* _env) {
   args::ValueFlag<double> shamba_th2_cmd(group4, "shamba_th2", "SHaMBa utility threshold below which the modules after the first one are skipped [def: 0.02]", {"shamba_th2"});
   args::Flag monkey_load_only_cmd(group4, "monkey_load_only", "Monkey's levels are sized from the keys of the load phase only, levels added later get 0", {"monkey_load_only"});
   args::ValueFlag<std::string> layout_entries_cmd(group4, "layout_entries", "Load each level directly instead of ingesting through compactions: comma-separated entries of each level, top (first non-empty level) to bottom (last level); the inserts of --iwp fill them from the last level up, and auto compactions are disabled [def: off]", {"layout_entries"});
+  args::Flag keep_load_cache_cmd(group4, "keep_load_cache", "Start every query phase with the block cache left by loading, instead of an empty one", {"keep_load_cache"});
+  args::Flag keep_dbs_cmd(group4, "keep_dbs", "Keep each method's database after its run instead of destroying it", {"keep_dbs"});
+  args::Flag monkey_coverage_cmd(group4, "monkey_coverage", "Also run Monkey weighted by the part of the key space each level covers (with --monkey)", {"monkey_coverage"});
+  args::Flag partitioned_cmd(group4, "partitioned", "Also run RocksDB with partitioned index and filters (rocksdb-partitioned)", {"partitioned"});
+  args::Flag skip_mnemosyne_cmd(group4, "skip_mnemosyne", "Do not run Mnemosyne and Mnemosyne+", {"skip_mnemosyne"});
+  args::ValueFlag<std::string> warmup_wpath_cmd(group4, "warmup_qwp", "Lookups that every method runs before its query phase, not measured", {"warmup_qwp"});
+  args::Flag rebuild_filters_cmd(group4, "rebuild_filters", "Rewrite every level >= 1 in place before the query phase (after --warmup_qwp), so that every filter is rebuilt", {"rebuild_filters"});
   args::Flag only_monkey_cmd(group4, "only_monkey", "Only run Monkey, with the block cache from --bcc_meta_ratio and --bcc_meta_bytes", {"only_monkey"});
   args::Flag no_pin_cmd(group4, "no_pin", "Do not pin any index or filter block in the block cache", {"no_pin"});
   args::Flag no_compression_cmd(group4, "no_compression", "Store SST files uncompressed", {"no_compression"});
@@ -890,6 +1037,13 @@ int parse_arguments2(int argc, char *argv[], EmuEnv* _env) {
   _env->no_pinning = no_pin_cmd ? true : false;
   _env->monkey_load_only = monkey_load_only_cmd ? true : false;
   _env->only_monkey = only_monkey_cmd ? true : false;
+  _env->keep_load_cache = keep_load_cache_cmd ? true : false;
+  _env->keep_dbs = keep_dbs_cmd ? true : false;
+  _env->run_monkey_coverage = monkey_coverage_cmd ? true : false;
+  _env->run_partitioned = partitioned_cmd ? true : false;
+  _env->skip_mnemosyne = skip_mnemosyne_cmd ? true : false;
+  _env->warmup_wpath = warmup_wpath_cmd ? args::get(warmup_wpath_cmd) : "";
+  _env->rebuild_filters = rebuild_filters_cmd ? true : false;
   _env->layout_entries.clear();
   if (layout_entries_cmd) {
     std::stringstream ss(args::get(layout_entries_cmd));

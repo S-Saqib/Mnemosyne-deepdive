@@ -9,7 +9,9 @@ RUN_PREFIX="${OUTPUT_DIR}-run"
 for i in `seq 1 ${runs}`
 do
 	# RESUME=1 continues with the workloads of the run that was stopped
-	if [ "${RESUME:-0}" != "1" ]; then
+	# KEEP_WORKLOADS=1 reuses the workload when it exists (load_gen is deterministic, so it
+	# is the one it would write), so that other experiments can read it meanwhile
+	if [ "${RESUME:-0}" != "1" ] && { [ "${KEEP_WORKLOADS:-0}" != "1" ] || [ ! -f "../workload_generator_scripts/filter_fp_${TAG}/Z1.0_query_workload.txt" ]; }; then
 		echo "[Cache Miss] ⏳ Preparing workloads for Run ${i}..."
 		cd ../workload_generator_scripts/
 		../workload_generator_scripts/filter_fp_workload.sh

@@ -43,7 +43,7 @@ if [ "${BCC_META_RATIO}" = "2" ]; then
 else
 	BCC_SUFFIX="-bcc${BCC_META_RATIO}"
 	BCC_TITLE=", block cache ${BCC_META_RATIO}X"
-	export KEEP_WORKLOADS=1
+	export KEEP_WORKLOADS="${KEEP_WORKLOADS:-1}"
 fi
 FIG_PREFIX="FigKeySpan${BCC_SUFFIX}"
 FIG_DIR="${FIG_DIR:-../exp-figures}"

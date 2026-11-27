@@ -15,6 +15,7 @@ mpl.rcParams.update({'font.size': fontsize})
 # method in query_lat_exp's "cache stats (<method>)" lines, label under its bar
 methods = [
     ['rocksdb', 'RocksDB'],
+    ['rocksdb-partitioned', 'RocksDB-Part'],
     ['monkey-bottom-up', 'Monkey-BU'],
     ['monkey-top-down', 'Monkey-TD'],
     ['mnemosyne', 'Mnemosyne'],

@@ -17,6 +17,7 @@ methods = [
     ['rocksdb', 'RocksDB'],
     ['monkey-bottom-up', 'Monkey-BU'],
     ['monkey-top-down', 'Monkey-TD'],
+    ['monkey-coverage', 'Monkey-Cov'],
     ['mnemosyne', 'Mnemosyne'],
     ['mnemosyne-plus', 'Mnemosyne$^+$'],
     ['elasticbf', 'ElasticBF'],
@@ -26,6 +27,7 @@ methods = [
 workloads = [
     ['fillseq', 'fillseq'],
     ['filluniquerandom', 'filluniquerandom'],
+    ['fillmostlyseq', 'mostly seq.'],
     ['fillrandom', 'fillrandom']
 ]
 # column of merge_fill_order.py's CSV, legend label, color; bottom to top

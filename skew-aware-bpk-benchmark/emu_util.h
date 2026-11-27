@@ -92,6 +92,22 @@ void ingestWorkload(DB* db, const EmuEnv* _env, Options *op, const BlockBasedTab
 //   "level span (<name>): L<i>=<entries>:<min>:<max>:<covered> ..." where covered is the
 //   sum of the key ranges of the files of the level
 void printLevelSpans(DB* db, const std::string& name, ofstream &of, const std::string& label = "level span");
+// E&A paper additions
+// part of the key space covered by the files of every level (index = level), in [0, 1]
+std::vector<double> levelCoverage(DB* db);
+// entries of every level (index = level)
+std::vector<double> levelEntries(DB* db);
+// bits-per-key of the filters of every level, from the table properties: "level bpk (<name>): L3=25.6 ..."
+void printLevelBitsPerKey(DB* db, const std::string& name, ofstream &of);
+// Monkey's optimum when a lookup probes level i with probability weights[i] (Monkey: all 1)
+void solveWeightedMonkeyBitsPerKey(const std::vector<double>& level_entries, const std::vector<double>& weights,
+    double overall_bits_per_key, std::vector<double>* bpk_list, const std::string& label, ofstream &of);
+// rewrites every level >= 1 into itself with CompactFiles, so that every filter is rebuilt with the
+// current options (auto compactions are paused meanwhile)
+Status rewriteLevelsInPlace(DB* db, const Options& op, ofstream &of, const std::string& name);
+// block cache content by role and the live index and filter bytes: "cache at query start (<name>): ..."
+void printCacheContent(DB* db, const std::string& name, ofstream &of, const std::string& label);
+
 // block cache misses of the query phase, read from RocksDB's LOG
 struct RocksDBLogMisses {
   uint64_t data;

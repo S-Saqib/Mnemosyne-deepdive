@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iostream>
 #include <iomanip>
+#include <map>
 #include <queue>
 #include <sstream>
 #include <string>
@@ -771,18 +772,26 @@ void getMonkeyBitsPerKeyOfLoadPhase(size_t num_entries, size_t num_entries_per_t
 
 void solveMonkeyBitsPerKey(const std::vector<double>& level_entries, double overall_bits_per_key,
     std::vector<double>* bpk_list, const std::string& label, ofstream &of) {
+  solveWeightedMonkeyBitsPerKey(level_entries, std::vector<double>(level_entries.size(), 1.0),
+      overall_bits_per_key, bpk_list, label, of);
+}
+
+// minimize sum_i w(i) FPR(i) with FPR(i) = exp(-bits(i) ln2^2) and sum_i n(i) bits(i) = budget:
+// FPR(i) = lambda n(i)/(w(i) ln2^2), bits(i) = -(log_lambda + log(n(i)/(w(i) ln2^2)))/ln2^2,
+// with log_lambda such that the levels with a filter use the whole budget. Monkey is w = 1.
+void solveWeightedMonkeyBitsPerKey(const std::vector<double>& level_entries, const std::vector<double>& weights,
+    double overall_bits_per_key, std::vector<double>* bpk_list, const std::string& label, ofstream &of) {
   const double log_2_squared = std::pow(std::log(2), 2);
   const int levels = static_cast<int>(bpk_list->size());
   assert(static_cast<int>(level_entries.size()) == levels);
+  assert(static_cast<int>(weights.size()) == levels);
   double budget = 0;
   for (int i = 1; i < levels; i++) {
     budget += overall_bits_per_key*level_entries[i];
   }
-  // bits(i) = -(log_lambda + log(n(i)/ln2^2))/ln2^2 with log_lambda such that the
-  // levels with a filter use the whole budget
   std::vector<bool> has_filter(levels, false);
   for (int i = 1; i < levels; i++) {
-    has_filter[i] = level_entries[i] > 0;
+    has_filter[i] = level_entries[i] > 0 && weights[i] > 0;
   }
   std::vector<double> bits(levels, 0.0);
   while (true) {
@@ -791,7 +800,7 @@ void solveMonkeyBitsPerKey(const std::vector<double>& level_entries, double over
       if (!has_filter[i]) continue;
       const double scaled_entries = level_entries[i]/log_2_squared;
       S1 += scaled_entries;
-      S2 += scaled_entries*std::log(scaled_entries);
+      S2 += scaled_entries*std::log(scaled_entries/weights[i]);
     }
     std::fill(bits.begin(), bits.end(), 0.0);
     if (S1 == 0) break;
@@ -799,7 +808,7 @@ void solveMonkeyBitsPerKey(const std::vector<double>& level_entries, double over
     int largest_below_one_bit = -1;
     for (int i = 1; i < levels; i++) {
       if (!has_filter[i]) continue;
-      bits[i] = -(log_lambda + std::log(level_entries[i]/log_2_squared))/log_2_squared;
+      bits[i] = -(log_lambda + std::log(level_entries[i]/(weights[i]*log_2_squared)))/log_2_squared;
       if (bits[i] < 1.0 && (largest_below_one_bit < 0 || level_entries[i] > level_entries[largest_below_one_bit])) {
         largest_below_one_bit = i;
       }
@@ -815,6 +824,12 @@ void solveMonkeyBitsPerKey(const std::vector<double>& level_entries, double over
   of << label;
   for (int i = 1; i < levels; i++) {
     of << " L" << i << "=" << static_cast<uint64_t>(level_entries[i]);
+  }
+  bool weighted = false;
+  for (int i = 1; i < levels; i++) weighted = weighted || weights[i] != 1.0;
+  if (weighted) {
+    of << " weights:";
+    for (int i = 1; i < levels; i++) of << " L" << i << "=" << weights[i];
   }
   of << std::endl;
   of << "Configuring naive Monkey bpk list: ";
@@ -1996,6 +2011,7 @@ void printCacheStats(DB* db, const std::string& name, const QueryTracker* track,
      << " num_entries=" << num_entries << std::endl;
   // the levels as the lookups left them (see printLevelSpans)
   printLevelSpans(db, name, of, "final level span");
+  printLevelBitsPerKey(db, name, of);
   of << "compactions settled (" << name << "): status=" << wait_status.ToString()
      << " wait_ms=" << wait_ms
      << " sst_files_before=" << sst_files_before << " sst_files_after=" << props.size()
@@ -2144,4 +2160,129 @@ void printLevelSpans(DB* db, const std::string& name, ofstream &of, const std::s
     of << std::fixed << std::setprecision(4) << " L" << level.level << "=" << entries << ":" << lo << ":" << hi << ":" << covered;
   }
   of << std::endl;
+}
+
+
+// ---------------------------------------------------------------------------
+// E&A paper additions
+// ---------------------------------------------------------------------------
+
+std::vector<double> levelCoverage(DB* db) {
+  ColumnFamilyMetaData meta;
+  db->GetColumnFamilyMetaData(&meta);
+  std::vector<double> coverage(meta.levels.size(), 0.0);
+  for (const auto& level : meta.levels) {
+    double covered = 0;
+    for (const auto& f : level.files) {
+      covered += keyFraction(f.largestkey) - keyFraction(f.smallestkey);
+    }
+    coverage[level.level] = std::min(1.0, std::max(0.0, covered));
+  }
+  return coverage;
+}
+
+std::vector<double> levelEntries(DB* db) {
+  ColumnFamilyMetaData meta;
+  db->GetColumnFamilyMetaData(&meta);
+  std::vector<double> entries(meta.levels.size(), 0.0);
+  for (const auto& level : meta.levels) {
+    for (const auto& f : level.files) entries[level.level] += f.num_entries;
+  }
+  return entries;
+}
+
+void printLevelBitsPerKey(DB* db, const std::string& name, ofstream &of) {
+  TablePropertiesCollection props;
+  db->GetPropertiesOfAllTables(&props);
+  // table properties are keyed by path: match them by file name
+  std::map<std::string, std::shared_ptr<const TableProperties>> by_name;
+  for (const auto& p : props) {
+    const size_t slash = p.first.find_last_of('/');
+    by_name[slash == std::string::npos ? p.first : p.first.substr(slash + 1)] = p.second;
+  }
+  ColumnFamilyMetaData meta;
+  db->GetColumnFamilyMetaData(&meta);
+  of << "level bpk (" << name << "):";
+  for (const auto& level : meta.levels) {
+    if (level.files.empty()) continue;
+    double bits = 0, entries = 0;
+    for (const auto& f : level.files) {
+      std::string fname = f.relative_filename;
+      const size_t slash = fname.find_last_of('/');
+      if (slash != std::string::npos) fname = fname.substr(slash + 1);
+      auto it = by_name.find(fname);
+      if (it == by_name.end()) continue;
+      bits += 8.0*it->second->filter_size;
+      entries += it->second->num_entries - it->second->num_range_deletions;
+    }
+    of << std::fixed << std::setprecision(3) << " L" << level.level << "=" << (entries > 0 ? bits/entries : 0.0);
+  }
+  of << std::endl;
+}
+
+Status rewriteLevelsInPlace(DB* db, const Options& op, ofstream &of, const std::string& name) {
+  const bool auto_compactions = !db->GetOptions().disable_auto_compactions;
+  Status s;
+  if (auto_compactions) {
+    s = db->SetOptions({{"disable_auto_compactions", "true"}});
+    if (!s.ok()) return s;
+  }
+  WaitForCompactOptions wait_options;
+  wait_options.timeout = std::chrono::minutes(30);
+  db->WaitForCompact(wait_options);
+  ColumnFamilyMetaData meta;
+  db->GetColumnFamilyMetaData(&meta);
+  CompactionOptions co;
+  co.compression = op.compression;
+  co.output_file_size_limit = op.target_file_size_base;
+  of << "rewrite levels in place (" << name << "):";
+  for (const auto& level : meta.levels) {
+    if (level.level == 0 || level.files.empty()) continue;
+    std::vector<std::string> files;
+    for (const auto& f : level.files) files.push_back(f.relative_filename);
+    s = db->CompactFiles(co, files, level.level);
+    if (!s.ok()) {
+      of << " L" << level.level << " failed: " << s.ToString() << std::endl;
+      break;
+    }
+    of << " L" << level.level << "=" << files.size() << " files";
+  }
+  of << std::endl;
+  if (auto_compactions) {
+    const Status r = db->SetOptions({{"disable_auto_compactions", "false"}});
+    if (s.ok()) s = r;
+  }
+  return s;
+}
+
+void printCacheContent(DB* db, const std::string& name, ofstream &of, const std::string& label) {
+  const BlockBasedTableOptions* table_op =
+      db->GetOptions().table_factory->GetOptions<BlockBasedTableOptions>();
+  uint64_t data_bytes = 0, index_bytes = 0, filter_bytes = 0, other_bytes = 0, capacity = 0;
+  if (table_op && table_op->block_cache) {
+    capacity = table_op->block_cache->GetCapacity();
+    table_op->block_cache->ApplyToAllEntries(
+        [&](const Slice&, Cache::ObjectPtr, size_t charge, const Cache::CacheItemHelper* helper) {
+          if (helper == nullptr) { other_bytes += charge; return; }
+          if (helper->role == CacheEntryRole::kDataBlock) data_bytes += charge;
+          else if (helper->role == CacheEntryRole::kIndexBlock) index_bytes += charge;
+          else if (helper->role == CacheEntryRole::kFilterBlock || helper->role == CacheEntryRole::kFilterMetaBlock) filter_bytes += charge;
+          else other_bytes += charge;
+        }, {});
+  }
+  TablePropertiesCollection props;
+  db->GetPropertiesOfAllTables(&props);
+  uint64_t live_index = 0, live_filter = 0;
+  for (const auto& p : props) {
+    live_index += p.second->index_size;
+    live_filter += p.second->filter_size;
+  }
+  of << label << " (" << name << "):"
+     << " capacity=" << capacity
+     << " data_bytes=" << data_bytes
+     << " index_bytes=" << index_bytes
+     << " filter_bytes=" << filter_bytes
+     << " other_bytes=" << other_bytes
+     << " live_index_bytes=" << live_index
+     << " live_filter_bytes=" << live_filter << std::endl;
 }

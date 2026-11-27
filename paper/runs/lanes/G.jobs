@@ -1,0 +1,6 @@
+wait-for-lanes	while pgrep -f 'lane.sh lanes/[A-F].jobs' > /dev/null; do sleep 300; done
+scale	cd ../skew-aware-bpk-benchmark && ./exp_scale.sh
+e2e-ssd	cd ../skew-aware-bpk-benchmark && ./exp_e2e.sh
+ycsb-small	cd ../YCSB-cpp && FAST_DB_HOME=/home/cc/e2e_ssd/ycsb YCSB_RUNS=1 YCSB_BPK=12 YCSB_OUTPUT_TAG=_small_bpk12 YCSB_RECORDS=300000 YCSB_OPS=600000 YCSB_BCC=2097152 YCSB_WRITE_BUFFER_SIZE=335544 YCSB_ARENA_BLOCK_SIZE=10486 YCSB_TARGET_FILE_SIZE_BASE=335544 YCSB_MAX_BYTES_FOR_LEVEL_BASE=1342177 ./run_ycsb_basic.sh 1 true
+ycsb-mid	cd ../YCSB-cpp && FAST_DB_HOME=/home/cc/e2e_ssd/ycsb YCSB_RUNS=1 YCSB_BPK=12 YCSB_OUTPUT_TAG=_mid_bpk12 YCSB_RECORDS=3000000 YCSB_OPS=6000000 YCSB_BCC=20971520 YCSB_WRITE_BUFFER_SIZE=3355443 YCSB_ARENA_BLOCK_SIZE=104858 YCSB_TARGET_FILE_SIZE_BASE=3355443 YCSB_MAX_BYTES_FOR_LEVEL_BASE=13421773 ./run_ycsb_basic.sh 1 true
+END

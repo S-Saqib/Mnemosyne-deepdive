@@ -52,7 +52,7 @@ SHAMBA_TH1="${SHAMBA_TH1:-0.01}"
 SHAMBA_TH2="${SHAMBA_TH2:-0.02}"
 SHAMBA_FLAGS="--shamba --shamba_modules ${SHAMBA_MODULES} --shamba_skip ${SHAMBA_SKIP} --shamba_th1 ${SHAMBA_TH1} --shamba_th2 ${SHAMBA_TH2}"
 # no --dr/--dw: direct I/O is disabled (tmpfs does not support it)
-COMMON_FLAGS="-T ${T} -E ${E} -B ${B} -M ${M} -F ${F} --BCHPR ${BCHPR} --sst_dump_path ${SST_DUMP} --no_pin --no_compression --dd -p ${DB_HOME} -V 1 --monkey --monkey_load_only ${EBF_FLAGS} ${SHAMBA_FLAGS}"
+COMMON_FLAGS="-T ${T} -E ${E} -B ${B} -M ${M} -F ${F} --BCHPR ${BCHPR} --sst_dump_path ${SST_DUMP} --no_pin --no_compression --dd -p ${DB_HOME} -V 1 --monkey --monkey_load_only ${EBF_FLAGS} ${SHAMBA_FLAGS} ${EXTRA_QLE_FLAGS:-}"
 
 FS_TYPE=$(stat -f -c %T "$(dirname "${DB_HOME}")")
 if [ "${FS_TYPE}" != "tmpfs" ] && [ "${FS_TYPE}" != "ramfs" ]; then

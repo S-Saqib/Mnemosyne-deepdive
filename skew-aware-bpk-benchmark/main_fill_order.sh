@@ -12,7 +12,7 @@
 
 runs=$1
 
-read -r -a orders <<< "${ORDERS:-fillseq filluniquerandom fillrandom}"
+read -r -a orders <<< "${ORDERS:-fillseq filluniquerandom fillmostlyseq fillrandom}"
 OUTPUT_PREFIX="${OUTPUT_PREFIX:-output-fill-order-}"
 WORKLOAD_PREFIX="${WORKLOAD_PREFIX:-../workload_generator_scripts/fill_order_}"
 LOG_PREFIX="${LOG_PREFIX:-../run_fill_order_}"
@@ -23,6 +23,10 @@ DB_PREFIX="${DB_PREFIX:-/dev/shm/fill_order_}"
 if [ "${KEEP_WORKLOADS:-0}" != "1" ] || [ ! -f "${WORKLOAD_PREFIX}fillrandom/ingestion_workload.txt" ]; then
 	echo "[Fill Order] ⏳ Preparing the workloads..."
 	PREFIX="$(basename "${WORKLOAD_PREFIX}")" ../workload_generator_scripts/fill_order_workload.sh || exit 1
+fi
+if [ ! -f "${WORKLOAD_PREFIX}fillmostlyseq/ingestion_workload.txt" ]; then
+	echo "[Fill Order] ⏳ Preparing the fillmostlyseq workload..."
+	MOSTLY_SEQ_ONLY=1 PREFIX="$(basename "${WORKLOAD_PREFIX}")" ../workload_generator_scripts/fill_order_workload.sh || exit 1
 fi
 
 run_order() {

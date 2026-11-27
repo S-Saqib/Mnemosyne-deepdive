@@ -68,6 +68,15 @@ public:
   std::vector<uint64_t> layout_entries;
   std::string sst_dump_path = "";  // sst_dump_path | sst_dump binary that measures the metadata size that bcc_meta_ratio multiplies (empty => table properties of the open database)
 
+  // E&A paper additions (query_lat_exp)
+  bool keep_load_cache = false;   // keep_load_cache | start the query phase with the block cache left by loading (default: empty every method's block cache first)
+  bool keep_dbs = false;          // keep_dbs | keep each method's database after its run (default: destroy it, to save space)
+  bool run_monkey_coverage = false; // monkey_coverage | also run Monkey weighted by the part of the key space each level covers
+  bool run_partitioned = false;   // partitioned | also run RocksDB with partitioned index and filters (rocksdb-partitioned)
+  bool skip_mnemosyne = false;    // skip_mnemosyne | do not run Mnemosyne and Mnemosyne+
+  std::string warmup_wpath = "";  // warmup_qwp | lookups run by every method before the query phase (not measured)
+  bool rebuild_filters = false;   // rebuild_filters | rewrite every level >= 1 in place before the query phase, so that every filter is rebuilt
+
 
   // Other DBOptions
   bool create_if_missing = true;

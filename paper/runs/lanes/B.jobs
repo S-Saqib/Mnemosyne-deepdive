@@ -1,0 +1,2 @@
+sst-normal5	SKIP_BUILD=1 EXTRA_QLE_FLAGS=--partitioned ./fig_sst_size.sh --dist normal5
+END

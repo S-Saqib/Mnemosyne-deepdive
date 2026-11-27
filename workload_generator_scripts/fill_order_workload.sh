@@ -72,12 +72,21 @@ echo "fillseq: sorting the filluniquerandom inserts"
 LC_ALL=C sort -k2,2 -S 4G -T "${SEQ}" "${UNIQ}/ingestion_workload.txt" > "${SEQ}/ingestion_workload.txt"
 for Z in "${Z_LIST[@]}"; do ln -f "${UNIQ}/Z${Z}_query_workload.txt" "${SEQ}/"; done
 
+# fillmostlyseq: 90% of the filluniquerandom inserts in key order, the other 10% at random
+# positions among them (time-ordered keys with late or random writes)
+MSEQ="${PREFIX}fillmostlyseq"
+mkdir -p "${MSEQ}"
+echo "fillmostlyseq: ${MOSTLY_SEQ_RANDOM:-0.1} of the inserts at random positions"
+python3 mostly_seq_fill.py "${UNIQ}/ingestion_workload.txt" "${MSEQ}/ingestion_workload.txt" "${MOSTLY_SEQ_RANDOM:-0.1}"
+for Z in "${Z_LIST[@]}"; do ln -f "${UNIQ}/Z${Z}_query_workload.txt" "${MSEQ}/"; done
+if [ "${MOSTLY_SEQ_ONLY:-0}" = "1" ]; then exit 0; fi
+
 # fillrandom
 RND="${PREFIX}fillrandom"
 mkdir -p "${RND}"
 echo "fillrandom: load_gen -I${I} -U${U}"
 (cd "${RND}" && load_gen workload.txt -I${I} -U${U} -E${E} -L ${L} --UD 0 && queries && mv workload.txt ingestion_workload.txt)
 
-for d in "${UNIQ}" "${SEQ}" "${RND}"; do
+for d in "${UNIQ}" "${SEQ}" "${MSEQ}" "${RND}"; do
 	echo "${d}: $(cut -c1 "${d}/ingestion_workload.txt" | sort | uniq -c | tr '\n' ' ')unique keys $(cut -d' ' -f2 "${d}/ingestion_workload.txt" | LC_ALL=C sort -u -S 4G | wc -l)"
 done

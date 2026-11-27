@@ -1,0 +1,8 @@
+cache-size	SKIP_BUILD=1 ./fig_cache_size.sh --dist all
+cache-size-fine	./fig_cache_size_fine.sh
+sensitivity	cd ../skew-aware-bpk-benchmark && ./exp_sensitivity.sh
+rebuild-workloads	../workload_generator_scripts/rebuild_workload.sh
+rebuild	cd ../skew-aware-bpk-benchmark && BPK_LIST="6 12" REBUILD_LIST=1 ./exp_rebuild.sh
+rebuild-control	cd ../skew-aware-bpk-benchmark && BPK_LIST=12 REBUILD_LIST=0 ./exp_rebuild.sh
+write-mix	cd ../skew-aware-bpk-benchmark && ./exp_write_mix.sh
+END

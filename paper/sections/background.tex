@@ -57,17 +57,24 @@ from the database after loading. We run it with two level constructions:
 \emph{Monkey-BU} with dynamic (bottom-up) level sizing, and \emph{Monkey-TD} with
 top-down level sizing from $L_1$, which yields more levels and more files.
 
-\textbf{Mnemosyne}~\cite{zhu2025mnemosyne} allocates bits-per-key per file. It keeps
-accurate per-file counts of point lookups and of lookups that found a key, and whenever
-a flush or compaction writes a file, it gives the file the bits-per-key that minimize the
-expected number of wasted I/Os given those statistics. Files that are rarely probed may
-get no filter. Allocation happens only when filters are \emph{built}, so the statistics
-can only act on files written after the lookups that produced them.
-\textbf{Mnemosyne$^{+}$} also keeps a small per-file window of recent point-read counters
-(16 entries per file in our runs) to estimate access rates more precisely. The memory of
-these windows is charged to its budget.
-\authnote{Check that this description of Mnemosyne$^{+}$ matches the Mnemosyne paper's
-wording.}
+\textbf{Mnemosyne}~\cite{zhu2025mnemosyne} comes in two allocation modes in its artifact,
+which we evaluate separately. \emph{Mnemosyne} recomputes a Monkey-style allocation every
+time a flush or compaction writes a file. It treats each $L_0$ file and each deeper level as
+one group, solves the same optimization as Monkey over the groups as they will be after the
+job, and drops (gives no filter to) a group whose share falls below one bit-per-key. It uses
+no access statistics; unlike Monkey, it follows the tree as it changes and needs no
+prediction of level sizes. \emph{Mnemosyne$^{+}$} is the workload-aware mode. It keeps
+accurate per-file counts of point lookups and of lookups that found their key, carried
+across compactions, and gives each new file the bits-per-key that minimize the expected
+number of wasted reads given the zero-result lookups the file is expected to receive. Files
+whose lookups all found their key, and last-level files that no lookup reached, get no
+filter. At lookup time, it may also skip the filter of a file whose estimated lookups all
+find their key. Until any lookup has been counted, it falls back to Mnemosyne's allocation.
+Its per-file counters (a window of 16 entries per file in our runs) are charged to its
+budget. Both modes split filters into modules of $b$ bits-per-key, so that a file with more
+than $b$ bits-per-key has several modules.
+\authnote{Align the names with the Mnemosyne paper: there, ``Mnemosyne'' may denote the
+workload-aware system as a whole.}
 
 \textbf{ElasticBF}~\cite{li2019elasticbf} divides each file into segments (256\,KB here)
 and builds $n=6$ independent filter units per segment, each with $b$ bits-per-key. One
@@ -86,6 +93,14 @@ $\beta(1-\alpha)(\mathit{FPR}_1-\mathit{FPR}_{12})$, is below a threshold (0.02)
 $\alpha$ is the fraction of the file's reads that found the key and $\beta$ is the file's
 share of all lookups. We ported SHaMBa from its public RocksDB~6.19 code base.
 
+\textbf{Two further configurations.} \emph{RocksDB-Part} is RocksDB with partitioned
+index and filter blocks (4\,KB partitions, pinned top-level index). It is RocksDB's own
+answer to large metadata, and we include it where metadata pressure dominates
+(\S\ref{sec:res:layout}). \emph{Monkey-Cov} is a variant of Monkey that we propose in
+\S\ref{sec:res:span}. It weights each level by the part of the key space its files cover,
+and it is computed from the file boundaries after loading; every level is then rewritten in
+place so that its filters get the new bits-per-key.
+
 \begin{table}[t]
 \centering
 \footnotesize
@@ -98,9 +113,11 @@ block cache; it is subtracted from that method's block cache.}
 Method & Granularity & Input & Decided & Out of cache \\
 \midrule
 RocksDB & global & -- & -- & -- \\
+RocksDB-Part & global & -- & -- & -- \\
 Monkey-BU/TD & level & level sizes & load & -- \\
-Mnemosyne & file & access stats & file build & -- \\
-Mnemosyne$^{+}$ & file & + read windows & file build & windows \\
+Monkey-Cov (new) & level & sizes, coverage & load & -- \\
+Mnemosyne & level, $L_0$ file & group sizes & file build & -- \\
+Mnemosyne$^{+}$ & file & access stats & file build, lookup & counters \\
 ElasticBF & segment & hotness & each lookup & units, metadata \\
 SHaMBa & module & utility & each lookup & -- \\
 \bottomrule

@@ -55,7 +55,7 @@ if [ ! -f "${WORKLOAD_HOME}/layout_entries.txt" ]; then
 fi
 LAYOUT_ENTRIES=$(cat "${WORKLOAD_HOME}/layout_entries.txt")
 # no --dr/--dw: direct I/O is disabled (tmpfs does not support it)
-COMMON_FLAGS="-T ${T} -E ${E} -B ${B} -M ${M} -F ${F} --BCHPR ${BCHPR} --bcc_meta_ratio ${BCC_META_RATIO} --sst_dump_path ${SST_DUMP} --no_pin --no_compression --dd -p ${DB_HOME} -V 1 --monkey --monkey_load_only --layout_entries ${LAYOUT_ENTRIES} ${EBF_FLAGS} ${SHAMBA_FLAGS}"
+COMMON_FLAGS="-T ${T} -E ${E} -B ${B} -M ${M} -F ${F} --BCHPR ${BCHPR} --bcc_meta_ratio ${BCC_META_RATIO} --sst_dump_path ${SST_DUMP} --no_pin --no_compression --dd -p ${DB_HOME} -V 1 --monkey --monkey_load_only --layout_entries ${LAYOUT_ENTRIES} ${EBF_FLAGS} ${SHAMBA_FLAGS} ${EXTRA_QLE_FLAGS:-}"
 
 FS_TYPE=$(stat -f -c %T "$(dirname "${DB_HOME}")")
 if [ "${FS_TYPE}" != "tmpfs" ] && [ "${FS_TYPE}" != "ramfs" ]; then

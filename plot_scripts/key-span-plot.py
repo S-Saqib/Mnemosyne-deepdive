@@ -16,6 +16,7 @@ mpl.rcParams.update({'font.size': fontsize})
 methods = [
     ['rocksdb', 'RocksDB'],
     ['monkey', 'Monkey'],
+    ['monkey-coverage', 'Monkey-Cov'],
     ['mnemosyne', 'Mnemosyne'],
     ['mnemosyne-plus', 'Mnemosyne$^+$'],
     ['elasticbf', 'ElasticBF'],

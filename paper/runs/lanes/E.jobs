@@ -1,0 +1,7 @@
+key-span-2x	SKIP_BUILD=1 RUNS=3 Z_LIST="0.0 0.6 1.0" EXTRA_QLE_FLAGS=--monkey_coverage ./fig_key_span.sh
+key-span-1.25x	SKIP_BUILD=1 RUNS=3 Z_LIST="0.0 0.6 1.0" KEEP_WORKLOADS=0 BCC_META_RATIO=1.25 EXTRA_QLE_FLAGS=--monkey_coverage ./fig_key_span.sh
+workload-miss	SKIP_BUILD=1 KEEP_WORKLOADS=1 WORKLOAD_NAMES="normal-sigma1.0 normal-sigma5.0 zipf uniform-existing-normal1-zero" ./fig_workload_miss.sh
+block-size-bpk12	SKIP_BUILD=1 BPK=12 EXTRA_QLE_FLAGS=--partitioned ./fig_block_size.sh --dist all
+block-size-bpk18	SKIP_BUILD=1 BPK=18 EXTRA_QLE_FLAGS=--partitioned ./fig_block_size.sh --dist all
+rw-mix	SKIP_BUILD=1 ./fig_rw_mix.sh
+END

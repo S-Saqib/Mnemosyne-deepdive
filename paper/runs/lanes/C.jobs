@@ -1,0 +1,3 @@
+cache-miss	SKIP_BUILD=1 RUNS=3 KEEP_WORKLOADS=1 ./fig_cache_miss.sh
+range-mix	SKIP_BUILD=1 ./fig_range_mix.sh
+END
