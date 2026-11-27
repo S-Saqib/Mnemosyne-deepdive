@@ -7,10 +7,16 @@
 #define EMU_ENVIRONMENT_H_
 
 #include <iostream>
+#include <vector>
 #include "rocksdb/table.h"
 
 using namespace std;
 
+
+// Shard bits of every block cache that the benchmarks create: 0 means a single shard.
+// -1 restores the RocksDB default, which picks up to 64 shards from the capacity (at
+// least 512 KB per shard).
+const int BLOCK_CACHE_NUM_SHARD_BITS = 0;
 
 class EmuEnv
 {
@@ -54,6 +60,13 @@ public:
   bool pin_top_level_index_and_filter;                        // TBC
   bool no_pinning = false;          // no_pin | do not pin any index or filter block in the block cache
   double bcc_metadata_ratio = 0.0;  // bcc_meta_ratio | block cache = ratio x index and filter size of RocksDB after ingestion (0 => use --BCC)
+  bool monkey_load_only = false;    // monkey_load_only | Monkey's bits-per-key come from the load phase only, levels added later get 0
+  bool only_monkey = false;  // only_monkey | only run Monkey in a finished run, see --bcc_meta_bytes
+  uint64_t bcc_metadata_bytes = 0;  // bcc_meta_bytes | metadata size that bcc_meta_ratio multiplies instead of the one of RocksDB (0 => measured)
+  // layout_entries | load each level directly (key span experiment): entries of each level from the
+  // first non-empty one down to the last one; empty => regular ingestion (see loadLevelLayout)
+  std::vector<uint64_t> layout_entries;
+  std::string sst_dump_path = "";  // sst_dump_path | sst_dump binary that measures the metadata size that bcc_meta_ratio multiplies (empty => table properties of the open database)
 
 
   // Other DBOptions
@@ -94,6 +107,7 @@ public:
   bool ebf_sync_load = false;           // --ebf_sync_load
   bool ebf_no_inheritance = false;      // --ebf_no_inherit
   bool ebf_keep_block_cache = false;    // --ebf_keep_bcc : do not shrink cache
+  uint32_t ebf_seg_meta_bytes = 0;     // --ebf_seg_meta_bytes : also shrink the cache by this much per segment, for the segment metadata kept in memory
 
   // SHaMBa (Mun et al., ADMS'22) -- see ../SHAMBA.md
   bool run_shamba = false;                // --shamba : also run SHaMBa

@@ -9,11 +9,14 @@ RUN_PREFIX="${OUTPUT_DIR}${TAG:+-run}"
 
 for i in `seq 1 ${runs}`
 do
-	echo "[Filter FP] ⏳ Preparing workloads for Run ${i}..."
-	cd ../workload_generator_scripts/
-	../workload_generator_scripts/filter_fp_workload.sh
-	cd -
-	./exp_filter_fp.sh
+	# RESUME=1 continues with the workloads of the run that was stopped
+	if [ "${RESUME:-0}" != "1" ]; then
+		echo "[Filter FP] ⏳ Preparing workloads for Run ${i}..."
+		cd ../workload_generator_scripts/
+		../workload_generator_scripts/filter_fp_workload.sh
+		cd -
+	fi
+	./exp_filter_fp.sh || exit 1
 	mkdir -p "${RUN_PREFIX}${i}"
 	mv ${OUTPUT_DIR}/*.txt ${RUN_PREFIX}${i}/
 done

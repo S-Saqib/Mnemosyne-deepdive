@@ -212,7 +212,7 @@ int runExperiments(EmuEnv* _env) {
       ;// do nothing
     } else {
       table_options.block_cache.reset();
-      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
+      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       ;// invoke manual block_cache
     }
     options.create_if_missing = true;
@@ -279,7 +279,7 @@ int runExperiments(EmuEnv* _env) {
       ;// do nothing
     } else {
       table_options.block_cache.reset();
-      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
+      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       ;// invoke manual block_cache
     }
 
@@ -343,7 +343,7 @@ int runExperiments(EmuEnv* _env) {
       ;// do nothing
     } else {
       table_options.block_cache.reset();
-      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
+      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       ;// invoke manual block_cache
     }
     table_options.bpk_alloc_type = rocksdb::BitsPerKeyAllocationType::kMnemosyneBpkAlloc;
@@ -407,7 +407,7 @@ int runExperiments(EmuEnv* _env) {
       ;// do nothing
     } else {
       table_options.block_cache.reset();
-      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
+      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       ;// invoke manual block_cache
     }
 
@@ -429,7 +429,7 @@ int runExperiments(EmuEnv* _env) {
         uint64_t budget = (uint64_t)(_env->bits_per_key * query_wd.insert_num / 8.0);
         if (!_env->ebf_keep_block_cache) bcc = bcc > budget ? bcc - budget : 0;
         running_stats_of << "elasticbf expected unit memory budget (bytes): " << budget << "\t block cache (bytes): " << bcc << std::endl;
-        ebf_table_options.block_cache = NewLRUCache(bcc, -1, false, _env->block_cache_high_priority_ratio);
+        ebf_table_options.block_cache = NewLRUCache(bcc, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       }
       ebf_options.table_factory.reset(NewBlockBasedTableFactory(ebf_table_options));
       ebf_options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
@@ -496,7 +496,7 @@ int runExperiments(EmuEnv* _env) {
       BlockBasedTableOptions shamba_table_options = table_options;
       configShamba(_env, &shamba_options, &shamba_table_options);
       if (_env->block_cache_capacity != 0) {
-        shamba_table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
+        shamba_table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       }
       shamba_options.table_factory.reset(NewBlockBasedTableFactory(shamba_table_options));
       shamba_options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();

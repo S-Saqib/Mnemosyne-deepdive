@@ -259,7 +259,9 @@ them are configurable or isolated in `elastic_bf.cc`.
 14. **Metadata memory** (segment keys, counters, queue nodes) is not charged
     against the filter budget (the paper reports ~4 bytes per segment; this
     implementation also keeps the segment's smallest/largest keys).
-15. **Block cache in the harness** is shrunk by the unit budget (see fairness).
+15. **Block cache in the harness** is shrunk by the unit budget (see fairness),
+    and with `--ebf_seg_meta_bytes` by the segment metadata as well (520 B per
+    segment in the `exp_*` scripts that size the cache from the metadata of RocksDB).
 
 ## Limitations
 

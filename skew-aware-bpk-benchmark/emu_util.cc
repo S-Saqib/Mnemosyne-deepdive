@@ -5,7 +5,9 @@
 #include <iostream>
 #include <iomanip>
 #include <queue>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <sys/types.h>
 #include "file/filename.h"
@@ -14,6 +16,7 @@
 #include "rocksdb/table.h"
 #include "rocksdb/filter_policy.h"
 #include "rocksdb/elastic_bf.h"
+#include "rocksdb/advanced_cache.h"
 #include "rocksdb/cache.h"
 #include "rocksdb/iostats_context.h"
 #include "rocksdb/perf_context.h"
@@ -728,6 +731,99 @@ void getNaiveMonkeyBitsPerKey(size_t num_entries, size_t num_entries_per_table, 
   of << naive_monkey_bits_per_key_list->back() << std::endl;
 }
 
+// getNaiveMonkeyBitsPerKey sizes every level from its capacity, so a last level
+// that is far from full takes most of the budget and gets few or no bits. This
+// one sizes the levels from the keys of the load phase, in the shape they take:
+//   top-down (dynamic_cmpct false): the levels fill from L1, T^i files each, and
+//     the deepest one holds the rest
+//   bottom-up (dynamic_cmpct true): the last level holds (T-1)/T of the keys, and
+//     so on up to the first level that fits in the capacity of the base level
+// As in Monkey, L0 gets overall_bits_per_key and the other levels share the budget
+// so as to minimize the sum of their false positive rates. A level that would get
+// less than 1 bit gets no filter and its bits go to the other levels.
+void getMonkeyBitsPerKeyOfLoadPhase(size_t num_entries, size_t num_entries_per_table, double size_ratio, size_t max_files_in_L0,
+    double overall_bits_per_key, std::vector<double>* bpk_list, bool dynamic_cmpct, ofstream &of) {
+  assert(bpk_list);
+  assert(bpk_list->size() > 1);
+  assert(size_ratio > 1);
+  const int levels = static_cast<int>(bpk_list->size());
+  const size_t entries_in_L0 = std::min(num_entries, num_entries_per_table*max_files_in_L0);
+  double remaining = static_cast<double>(num_entries - entries_in_L0);
+  const double base_capacity = size_ratio*num_entries_per_table;
+
+  std::vector<double> level_entries(levels, 0.0);
+  if (dynamic_cmpct) {
+    for (int i = levels - 1; i >= 1 && remaining > 0; i--) {
+      level_entries[i] = (i == 1 || remaining <= base_capacity) ? remaining : remaining*(size_ratio - 1.0)/size_ratio;
+      remaining -= level_entries[i];
+    }
+  } else {
+    double capacity = base_capacity;
+    for (int i = 1; i < levels && remaining > 0; i++) {
+      level_entries[i] = (i == levels - 1) ? remaining : std::min(capacity, remaining);
+      remaining -= level_entries[i];
+      capacity *= size_ratio;
+    }
+  }
+
+  solveMonkeyBitsPerKey(level_entries, overall_bits_per_key, bpk_list, "Monkey levels from the load phase keys:", of);
+}
+
+void solveMonkeyBitsPerKey(const std::vector<double>& level_entries, double overall_bits_per_key,
+    std::vector<double>* bpk_list, const std::string& label, ofstream &of) {
+  const double log_2_squared = std::pow(std::log(2), 2);
+  const int levels = static_cast<int>(bpk_list->size());
+  assert(static_cast<int>(level_entries.size()) == levels);
+  double budget = 0;
+  for (int i = 1; i < levels; i++) {
+    budget += overall_bits_per_key*level_entries[i];
+  }
+  // bits(i) = -(log_lambda + log(n(i)/ln2^2))/ln2^2 with log_lambda such that the
+  // levels with a filter use the whole budget
+  std::vector<bool> has_filter(levels, false);
+  for (int i = 1; i < levels; i++) {
+    has_filter[i] = level_entries[i] > 0;
+  }
+  std::vector<double> bits(levels, 0.0);
+  while (true) {
+    double S1 = 0, S2 = 0;
+    for (int i = 1; i < levels; i++) {
+      if (!has_filter[i]) continue;
+      const double scaled_entries = level_entries[i]/log_2_squared;
+      S1 += scaled_entries;
+      S2 += scaled_entries*std::log(scaled_entries);
+    }
+    std::fill(bits.begin(), bits.end(), 0.0);
+    if (S1 == 0) break;
+    const double log_lambda = -(budget + S2)/S1;
+    int largest_below_one_bit = -1;
+    for (int i = 1; i < levels; i++) {
+      if (!has_filter[i]) continue;
+      bits[i] = -(log_lambda + std::log(level_entries[i]/log_2_squared))/log_2_squared;
+      if (bits[i] < 1.0 && (largest_below_one_bit < 0 || level_entries[i] > level_entries[largest_below_one_bit])) {
+        largest_below_one_bit = i;
+      }
+    }
+    if (largest_below_one_bit < 0) break;
+    has_filter[largest_below_one_bit] = false;
+  }
+
+  bpk_list->at(0) = overall_bits_per_key;
+  for (int i = 1; i < levels; i++) {
+    bpk_list->at(i) = bits[i];
+  }
+  of << label;
+  for (int i = 1; i < levels; i++) {
+    of << " L" << i << "=" << static_cast<uint64_t>(level_entries[i]);
+  }
+  of << std::endl;
+  of << "Configuring naive Monkey bpk list: ";
+  for (int i = 0; i + 1 < levels; i++) {
+    of << bpk_list->at(i) << ",";
+  }
+  of << bpk_list->back() << std::endl;
+}
+
 void printEmulationOutput(const EmuEnv* _env, const QueryTracker *track, ofstream & of, uint16_t runs) {
   int l = 16;
   of << std::endl;
@@ -1033,7 +1129,7 @@ void configOptions(EmuEnv* _env, Options *op, BlockBasedTableOptions *table_op, 
   if (_env->block_cache_capacity == 0) {
       ;// do nothing
   } else {
-      std::shared_ptr<Cache> cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
+      std::shared_ptr<Cache> cache = NewLRUCache(_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       table_op->block_cache = cache;
       ;// invoke manual block_cache
   }
@@ -1644,6 +1740,13 @@ uint64_t getElasticBFBudgetBytes(const Options& op) {
   return static_cast<uint64_t>(st.budget_bits / 8.0);
 }
 
+uint64_t getElasticBFNumSegments(const Options& op) {
+  ElasticBFStatistics st;
+  Status s = GetElasticBFStatistics(op.table_factory.get(), &st);
+  if (!s.ok()) return 0;
+  return st.num_segments;
+}
+
 
 // Size of the index and filter blocks of all live SST files, i.e. the
 // metadata that RocksDB keeps in the block cache.
@@ -1658,24 +1761,250 @@ uint64_t getIndexAndFilterSize(DB* db) {
   return total;
 }
 
+// Sums the "index block size" and "filter block size" that sst_dump prints for
+// every SST file of db_path.
+uint64_t getIndexAndFilterSizeBySstDump(const std::string& sst_dump_path, const std::string& db_path) {
+  std::string cmd = sst_dump_path + " --file=" + db_path + " --command=none --show_properties 2>/dev/null";
+  FILE* pipe = popen(cmd.c_str(), "r");
+  if (pipe == nullptr) return 0;
+  uint64_t total = 0;
+  char line[4096];
+  while (fgets(line, sizeof(line), pipe) != nullptr) {
+    std::string l(line);
+    size_t start = l.find_first_not_of(" \t");
+    if (start == std::string::npos) continue;
+    if (l.compare(start, 16, "index block size") != 0 && l.compare(start, 17, "filter block size") != 0) continue;
+    size_t colon = l.rfind(':');
+    if (colon != std::string::npos) total += strtoull(l.c_str() + colon + 1, nullptr, 10);
+  }
+  return pclose(pipe) == 0 ? total : 0;
+}
+
+// To be called on the database that the load phase left. With dynamic level
+// bytes the tree grows upwards, so the levels above the base level are the ones
+// the load phase did not populate; otherwise they are those below the deepest
+// populated level. L0 always keeps its bits-per-key.
+void zeroMonkeyBitsPerKeyOfNewLevels(DB* db, bool dynamic_cmpct, std::vector<double>* bpk_list, ofstream &of) {
+  auto cfh = reinterpret_cast<rocksdb::ColumnFamilyHandleImpl*>(db->DefaultColumnFamily());
+  const auto* vstorage = cfh->cfd()->current()->storage_info();
+  int num_levels = static_cast<int>(bpk_list->size());
+  if (dynamic_cmpct) {
+    for (int i = 1; i < vstorage->base_level() && i < num_levels; i++) {
+      bpk_list->at(i) = 0.0;
+    }
+  } else {
+    int deepest = 0;
+    for (int i = 0; i < vstorage->num_levels(); i++) {
+      if (!vstorage->LevelFiles(i).empty()) deepest = i;
+    }
+    for (int i = deepest + 1; i < num_levels; i++) {
+      bpk_list->at(i) = 0.0;
+    }
+  }
+  of << "monkey bpk list of the load phase levels :";
+  for (double bpk : *bpk_list) {
+    of << " " << bpk;
+  }
+  of << std::endl;
+}
+
+// Value of a ticker in a statistics dump of RocksDB's LOG, false if it is not there.
+static bool tickerInLogDump(const std::string& dump, const std::string& ticker, uint64_t* value) {
+  const std::string key = ticker + " COUNT : ";
+  const size_t pos = dump.find(key);
+  if (pos == std::string::npos) return false;
+  *value = strtoull(dump.c_str() + pos + key.size(), nullptr, 10);
+  return true;
+}
+
+// The block cache misses of the query phase, as RocksDB reports them in its LOG:
+// marks the end of the query phase in the LOG, asks RocksDB to dump its statistics
+// there, and reads the first dump after the mark that has caught up with the
+// tickers. The statistics were reset before the workload, and the dump has every
+// thread, so it includes the reads of background compactions. Stops the experiment
+// if no such dump appears, rather than report misses from another source.
+RocksDBLogMisses readMissesFromRocksDBLog(DB* db, const std::string& name, ofstream &of) {
+  std::shared_ptr<Statistics> stats = db->GetOptions().statistics;
+  const uint64_t ticker_data = stats->getTickerCount(BLOCK_CACHE_DATA_MISS);
+  const uint64_t ticker_index = stats->getTickerCount(BLOCK_CACHE_INDEX_MISS);
+  const uint64_t ticker_filter = stats->getTickerCount(BLOCK_CACHE_FILTER_MISS);
+
+  const DBOptions db_options = db->GetDBOptions();
+  const std::string log_path = db->GetName() + "/LOG";
+  db_options.info_log->Flush();
+  std::streamoff log_offset = 0;
+  {
+    std::ifstream log_file(log_path, std::ios::binary | std::ios::ate);
+    if (log_file) log_offset = log_file.tellg();
+  }
+  const std::string mark = "query phase finished (" + name + ")";
+  Log(InfoLogLevel::INFO_LEVEL, db_options.info_log, "%s", mark.c_str());
+
+  Status dump_status = db->SetDBOptions({{"stats_dump_period_sec", "1"}});
+  RocksDBLogMisses misses{0, 0, 0};
+  bool found = false;
+  for (int second = 0; dump_status.ok() && !found && second < 60; second++) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    db_options.info_log->Flush();
+    std::ifstream log_file(log_path, std::ios::binary);
+    log_file.seekg(log_offset);
+    std::stringstream tail;
+    tail << log_file.rdbuf();
+    const std::string log_tail = tail.str();
+    const size_t mark_pos = log_tail.find(mark);
+    if (mark_pos == std::string::npos) continue;
+    size_t dump_pos = log_tail.find("STATISTICS:", mark_pos);
+    while (dump_pos != std::string::npos && !found) {
+      const size_t next_pos = log_tail.find("STATISTICS:", dump_pos + 1);
+      const std::string dump = log_tail.substr(dump_pos, next_pos == std::string::npos ? next_pos : next_pos - dump_pos);
+      found = tickerInLogDump(dump, "rocksdb.block.cache.data.miss", &misses.data) &&
+              tickerInLogDump(dump, "rocksdb.block.cache.index.miss", &misses.index) &&
+              tickerInLogDump(dump, "rocksdb.block.cache.filter.miss", &misses.filter) &&
+              misses.data >= ticker_data && misses.index >= ticker_index && misses.filter >= ticker_filter;
+      dump_pos = next_pos;
+    }
+  }
+  const Status restore_status = db->SetDBOptions({{"stats_dump_period_sec", std::to_string(db_options.stats_dump_period_sec)}});
+  if (!found) {
+    of << "rocksdb log stats (" << name << "): no statistics dump after the query phase in " << log_path
+       << " (" << dump_status.ToString() << ")" << std::endl;
+    std::cerr << "no statistics dump after the query phase in " << log_path << std::endl;
+    std::exit(1);
+  }
+  if (!restore_status.ok()) of << restore_status.ToString() << std::endl;
+  of << "rocksdb log stats (" << name << "):"
+     << " data_misses=" << misses.data
+     << " index_misses=" << misses.index
+     << " filter_misses=" << misses.filter
+     << " ticker_data_misses=" << ticker_data
+     << " ticker_index_misses=" << ticker_index
+     << " ticker_filter_misses=" << ticker_filter << std::endl;
+  return misses;
+}
+
 // One line per method with the filter counters of the query phase:
-// filter_misses are filter blocks (or modules) read because they were not in
-// the block cache, plus extra_filter_misses (ElasticBF units loaded on demand);
+// filter_misses are filter blocks (or modules) read because they were not in the
+// block cache, from RocksDB's LOG, plus extra_filter_misses (ElasticBF units loaded
+// on demand, which do not go through the block cache and so are not in the LOG);
 // positives, true positives and false positives count file lookups whose
 // filter was consulted, so a filter made of several modules counts once.
 void printFilterStats(DB* db, const std::string& name, const QueryTracker* track,
-                      uint64_t extra_filter_misses, ofstream &of) {
+                      const RocksDBLogMisses& log_misses, uint64_t extra_filter_misses, ofstream &of) {
   uint64_t positives = db->GetOptions().statistics->getTickerCount(BLOOM_FILTER_FULL_POSITIVE);
   uint64_t negatives = db->GetOptions().statistics->getTickerCount(BLOOM_FILTER_USEFUL);
   uint64_t true_positives = track->bloom_sst_true_positive_count;
   uint64_t false_positives = positives > true_positives ? positives - true_positives : 0;
   of << "filter stats (" << name << "):"
-     << " filter_misses=" << track->filter_block_read_count + extra_filter_misses
+     << " filter_misses=" << log_misses.filter + extra_filter_misses
      << " filter_cache_hits=" << track->block_cache_filter_hit_count
      << " filter_positives=" << positives
      << " true_positives=" << true_positives
      << " false_positives=" << false_positives
      << " filter_negatives=" << negatives << std::endl;
+}
+
+// One line per method with the block cache misses of the query phase and the
+// shape of the database: data_misses, index_misses and filter_misses are blocks
+// read because they were not in the block cache, from RocksDB's LOG (see
+// readMissesFromRocksDBLog; filter_misses matches printFilterStats), and the
+// metadata is the index and filter size of the live SST files. The LOG also counts
+// the lookups of background compactions, so fg_data_misses, fg_index_misses,
+// fg_filter_misses and fg_data_cache_hits only count this thread (the same when
+// nothing is written). filter_required_bytes is the memory that the filters need
+// (all filters, or the unit budget of ElasticBF, whose filter_bytes is every unit
+// on disk), filter_resident_bytes what is in memory at the end of the query phase
+// (filter blocks in the block cache, or the resident units of ElasticBF).
+void printCacheStats(DB* db, const std::string& name, const QueryTracker* track,
+                     const RocksDBLogMisses& log_misses, uint64_t extra_filter_misses, ofstream &of) {
+  std::shared_ptr<Statistics> stats = db->GetOptions().statistics;
+  // the tickers also count the block reads of compactions, so they are read
+  // before waiting for the compactions below
+  const uint64_t data_cache_hits = stats->getTickerCount(BLOCK_CACHE_DATA_HIT);
+  // settle the database: the shape and the memory below are what remains after
+  // the compactions that the workload left behind. The foreground counters are
+  // per thread, so that compactions do not change them.
+  uint64_t filter_bytes_before = 0, sst_files_before = 0;
+  {
+    TablePropertiesCollection props_before;
+    db->GetPropertiesOfAllTables(&props_before);
+    sst_files_before = props_before.size();
+    for (const auto& p : props_before) {
+      filter_bytes_before += p.second->filter_size;
+    }
+  }
+  WaitForCompactOptions wait_options;
+  wait_options.timeout = std::chrono::minutes(30);
+  const auto wait_start = std::chrono::steady_clock::now();
+  const Status wait_status = db->WaitForCompact(wait_options);
+  const auto wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - wait_start).count();
+  TablePropertiesCollection props;
+  db->GetPropertiesOfAllTables(&props);
+  uint64_t index_bytes = 0, filter_bytes = 0, num_entries = 0;
+  for (const auto& p : props) {
+    index_bytes += p.second->index_size;
+    filter_bytes += p.second->filter_size;
+    num_entries += p.second->num_entries;
+  }
+  const BlockBasedTableOptions* table_op =
+      db->GetOptions().table_factory->GetOptions<BlockBasedTableOptions>();
+  uint64_t block_cache_bytes = (table_op && table_op->block_cache) ? table_op->block_cache->GetCapacity() : 0;
+  uint64_t fg_data_accesses = 0;
+  if (get_perf_context()->level_to_perf_context != nullptr) {
+    for (const auto& level : *get_perf_context()->level_to_perf_context) {
+      fg_data_accesses += level.second.used_data_block_count;
+    }
+  }
+  uint64_t fg_data_cache_hits = get_perf_context()->block_cache_hit_count -
+      track->block_cache_index_hit_count - track->block_cache_filter_hit_count;
+  uint64_t data_cache_bytes = 0, index_cache_bytes = 0, filter_cache_bytes = 0;
+  if (table_op && table_op->block_cache) {
+    table_op->block_cache->ApplyToAllEntries(
+        [&](const Slice&, Cache::ObjectPtr, size_t charge, const Cache::CacheItemHelper* helper) {
+          if (helper == nullptr) return;
+          if (helper->role == CacheEntryRole::kDataBlock) data_cache_bytes += charge;
+          if (helper->role == CacheEntryRole::kIndexBlock) index_cache_bytes += charge;
+          if (helper->role == CacheEntryRole::kFilterBlock) filter_cache_bytes += charge;
+        }, {});
+  }
+  uint64_t filter_required_bytes = filter_bytes, filter_resident_bytes = filter_cache_bytes;
+  ElasticBFStatistics ebf_stats;
+  if (GetElasticBFStatistics(db->GetOptions().table_factory.get(), &ebf_stats).ok()) {
+    filter_required_bytes = static_cast<uint64_t>(ebf_stats.budget_bits / 8.0);
+    filter_resident_bytes = static_cast<uint64_t>(ebf_stats.used_bits / 8.0);
+  }
+  of << "cache stats (" << name << "):"
+     << " data_misses=" << log_misses.data
+     << " data_cache_hits=" << data_cache_hits
+     << " index_misses=" << log_misses.index
+     << " index_cache_hits=" << track->block_cache_index_hit_count
+     << " filter_misses=" << log_misses.filter + extra_filter_misses
+     << " filter_cache_hits=" << track->block_cache_filter_hit_count
+     << " fg_index_misses=" << track->index_block_read_count
+     << " fg_filter_misses=" << track->filter_block_read_count + extra_filter_misses
+     << " sst_files=" << props.size()
+     << " index_bytes=" << index_bytes
+     << " filter_bytes=" << filter_bytes
+     << " metadata_bytes=" << index_bytes + filter_bytes
+     << " block_cache_bytes=" << block_cache_bytes
+     << " fg_data_misses=" << fg_data_accesses - fg_data_cache_hits
+     << " fg_data_cache_hits=" << fg_data_cache_hits
+     << " data_cache_bytes=" << data_cache_bytes
+     << " index_cache_bytes=" << index_cache_bytes
+     << " filter_cache_bytes=" << filter_cache_bytes
+     << " filter_required_bytes=" << filter_required_bytes
+     << " filter_resident_bytes=" << filter_resident_bytes
+     << " num_entries=" << num_entries << std::endl;
+  of << "compactions settled (" << name << "): status=" << wait_status.ToString()
+     << " wait_ms=" << wait_ms
+     << " sst_files_before=" << sst_files_before << " sst_files_after=" << props.size()
+     << " filter_bytes_before=" << filter_bytes_before << " filter_bytes_after=" << filter_bytes << std::endl;
+}
+
+void printMissStats(DB* db, const std::string& name, const QueryTracker* track,
+                    uint64_t extra_filter_misses, ofstream &of) {
+  const RocksDBLogMisses log_misses = readMissesFromRocksDBLog(db, name, of);
+  printFilterStats(db, name, track, log_misses, extra_filter_misses, of);
+  printCacheStats(db, name, track, log_misses, extra_filter_misses, of);
 }
 
 
@@ -1701,4 +2030,116 @@ void configShamba(const EmuEnv* _env, Options* op, BlockBasedTableOptions* table
   // the utility of a module is computed from the number of point reads and of
   // existing point reads of each file
   op->point_reads_track_method = rocksdb::PointReadsTrackMethod::kNaiiveTrack;
+}
+
+// ---------------------------------------------------------------------------
+// Key span experiment (../exp-scripts/fig_key_span.sh)
+// ---------------------------------------------------------------------------
+
+std::vector<int> layoutLevels(const EmuEnv* _env) {
+  std::vector<int> levels;
+  const int K = static_cast<int>(_env->layout_entries.size());
+  for (int j = 0; j < K; j++) {
+    levels.push_back(_env->num_levels - K + j);
+  }
+  return levels;
+}
+
+Status loadLevelLayout(DB* db, const EmuEnv* _env, const Options& op, const WriteOptions& write_op,
+    const FlushOptions& flush_op, const WorkloadDescriptor* wd, ofstream &of) {
+  if (!db->GetOptions().disable_auto_compactions) {
+    return Status::InvalidArgument("loadLevelLayout needs disable_auto_compactions");
+  }
+  std::vector<const Entry*> inserts;
+  for (const auto& qd : wd->queries) {
+    if (qd.type == INSERT) inserts.push_back(static_cast<const Entry*>(qd.entry_ptr));
+  }
+  uint64_t total = 0;
+  for (uint64_t n : _env->layout_entries) total += n;
+  if (total > inserts.size()) {
+    return Status::InvalidArgument("--layout_entries has " + std::to_string(total) +
+                                   " entries, the ingestion workload " + std::to_string(inserts.size()));
+  }
+  const std::vector<int> levels = layoutLevels(_env);
+  FlushOptions fo = flush_op;
+  fo.wait = true;
+  CompactionOptions co;
+  co.compression = op.compression;
+  co.output_file_size_limit = op.target_file_size_base;
+  size_t next = 0;
+  // the inserts of the workload are in this order: last level first, top level last
+  for (int j = static_cast<int>(levels.size()) - 1; j >= 0; j--) {
+    for (uint64_t n = 0; n < _env->layout_entries[j]; n++, next++) {
+      Status s = db->Put(write_op, inserts[next]->key, inserts[next]->value);
+      if (!s.ok()) return s;
+    }
+    Status s = db->Flush(fo);
+    if (!s.ok()) return s;
+    ColumnFamilyMetaData meta;
+    db->GetColumnFamilyMetaData(&meta);
+    std::vector<std::string> l0_files;
+    for (const auto& f : meta.levels[0].files) {
+      l0_files.push_back(f.relative_filename);
+    }
+    if (l0_files.empty()) continue;
+    s = db->CompactFiles(co, l0_files, levels[j]);
+    if (!s.ok()) return s;
+    of << "layout load: L" << levels[j] << " <- " << _env->layout_entries[j] << " entries from "
+       << l0_files.size() << " L0 files" << std::endl;
+  }
+  if (next < inserts.size()) {
+    of << "layout load: " << inserts.size() - next << " inserts of the workload are not loaded" << std::endl;
+  }
+  return Status::OK();
+}
+
+void ingestWorkload(DB* db, const EmuEnv* _env, Options *op, const BlockBasedTableOptions *table_op,
+    const WriteOptions *write_op, const ReadOptions *read_op, const FlushOptions *flush_op,
+    EnvOptions* env_op, const WorkloadDescriptor *wd, QueryTracker *query_track, ofstream &of) {
+  if (_env->layout_entries.empty()) {
+    runWorkload(db, _env, op, table_op, write_op, read_op, flush_op, env_op, wd, query_track, of);
+    return;
+  }
+  const Status s = loadLevelLayout(db, _env, *op, *write_op, *flush_op, wd, of);
+  if (!s.ok()) {
+    std::cerr << "layout load of " << db->GetName() << " failed: " << s.ToString() << std::endl;
+    of << "layout load of " << db->GetName() << " failed: " << s.ToString() << std::endl;
+    exit(1);
+  }
+}
+
+// position of a key in the key space of the workload generator, in [0, 1]: its first
+// characters as base-62 digits, ordered as in ASCII (0-9 < A-Z < a-z)
+static double keyFraction(const std::string& key) {
+  double fraction = 0, scale = 1.0/62;
+  for (size_t i = 0; i < key.size() && i < 10; i++, scale /= 62) {
+    const char c = key[i];
+    int digit;
+    if (c >= '0' && c <= '9') digit = c - '0';
+    else if (c >= 'A' && c <= 'Z') digit = 10 + (c - 'A');
+    else if (c >= 'a' && c <= 'z') digit = 36 + (c - 'a');
+    else digit = c < '0' ? 0 : 61;
+    fraction += digit*scale;
+  }
+  return fraction;
+}
+
+void printLevelSpans(DB* db, const std::string& name, ofstream &of) {
+  ColumnFamilyMetaData meta;
+  db->GetColumnFamilyMetaData(&meta);
+  of << "level span (" << name << "):";
+  for (const auto& level : meta.levels) {
+    if (level.files.empty()) continue;
+    double lo = 1, hi = 0, covered = 0;
+    uint64_t entries = 0;
+    for (const auto& f : level.files) {
+      const double a = keyFraction(f.smallestkey), b = keyFraction(f.largestkey);
+      lo = std::min(lo, a);
+      hi = std::max(hi, b);
+      covered += b - a;
+      entries += f.num_entries;
+    }
+    of << std::fixed << std::setprecision(4) << " L" << level.level << "=" << entries << ":" << lo << ":" << hi << ":" << covered;
+  }
+  of << std::endl;
 }

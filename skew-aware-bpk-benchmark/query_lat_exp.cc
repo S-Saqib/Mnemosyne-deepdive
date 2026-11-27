@@ -12,6 +12,7 @@
 #include <unordered_set>
 #include <queue>
 #include <iomanip>
+#include <sstream>
 #include "rocksdb/env.h"
 #include "rocksdb/iostats_context.h"
 #include "rocksdb/perf_context.h"
@@ -138,6 +139,11 @@ int runExperiments(EmuEnv* _env) {
   // init RocksDB configurations and experiment settings
   configOptions(_env, &options, &table_options, &write_options, &read_options, &flush_options);
    EnvOptions env_options (options);
+  if (!_env->layout_entries.empty()) {
+    // key span experiment: the levels are loaded directly (loadLevelLayout) and must
+    // stay as loaded; the workload is read-only, so no compaction is skipped
+    options.disable_auto_compactions = true;
+  }
   // parsing workload, already saved in some files, into memory for later use
   loadWorkload(&ingestion_wd);
   loadWorkload(&query_wd);
@@ -172,6 +178,130 @@ int runExperiments(EmuEnv* _env) {
     // Prepare Perf and I/O stats   
     QueryTracker *ingestion_query_track = new QueryTracker();   // stats tracker for each run
     options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
+
+    auto run_monkey = [&]() {
+    if (_env->run_monkey) {
+      // Monkey derives the bits-per-key of each level from the expected number of entries (same estimation as runtime_tput_exp)
+      long num_inserts = ingestion_wd.insert_num + query_wd.insert_num;
+      long space_amp = std::min((long)query_wd.update_num, (long)(num_inserts*(1.0 - 1.0/_env->size_ratio)));
+      if (_env->monkey_load_only) {
+        num_inserts = ingestion_wd.insert_num;
+        space_amp = 0;
+      }
+      // bottom-up fills the tree from the last level (dynamic level bytes), top-down fills it from level 1
+      // with --layout_entries the levels are known exactly, so bottom-up and top-down are
+      // the same Monkey: it runs once, as "monkey"
+      const bool layout = !_env->layout_entries.empty();
+      std::vector<bool> fill_orders = layout ? std::vector<bool>{true} : std::vector<bool>{true, false};
+      for (bool bottom_up : fill_orders) {
+        std::string name = layout ? "monkey" : (bottom_up ? "monkey-bottom-up" : "monkey-top-down");
+        QueryTracker *global_monkey_query_tracker = bottom_up ? &global_monkey_bottom_up_query_tracker : &global_monkey_top_down_query_tracker;
+
+        if (_env->block_cache_capacity == 0) {
+          ;// do nothing
+        } else {
+          table_options.block_cache.reset();
+          table_options.block_cache = NewLRUCache((uint64_t)_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
+          ;// invoke manual block_cache
+        }
+
+        options.create_if_missing = true;
+        table_options.bpk_alloc_type = rocksdb::BitsPerKeyAllocationType::kNaiveMonkeyBpkAlloc;
+        table_options.modular_filters = false;
+        std::vector<double> bpk_list (_env->num_levels, _env->bits_per_key);
+        if (layout) {
+          std::vector<double> level_entries(_env->num_levels, 0.0);
+          const std::vector<int> levels = layoutLevels(_env);
+          for (size_t j = 0; j < levels.size(); j++) level_entries[levels[j]] = _env->layout_entries[j];
+          // same marker as getMonkeyBitsPerKeyOfLoadPhase, for exp_resume_lib.sh
+          solveMonkeyBitsPerKey(level_entries, _env->bits_per_key, &bpk_list, "Monkey levels from the load phase keys:", running_stats_of);
+        } else if (_env->monkey_load_only) {
+          getMonkeyBitsPerKeyOfLoadPhase(num_inserts, floor(_env->buffer_size/_env->entry_size), _env->size_ratio,
+                  _env->level0_file_num_compaction_trigger, _env->bits_per_key, &bpk_list, bottom_up, running_stats_of);
+        } else {
+          getNaiveMonkeyBitsPerKey(num_inserts + space_amp, floor(_env->buffer_size/_env->entry_size), _env->size_ratio, 
+                  _env->level0_file_num_compaction_trigger, _env->bits_per_key, &bpk_list, bottom_up, false, running_stats_of);
+        }
+        table_options.naive_monkey_bpk_list = bpk_list;
+        options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+        options.level_compaction_dynamic_level_bytes = bottom_up;
+        s = DB::Open(options, _env->path + "-" + name, &db_monkey);
+        if (!s.ok()) std::cerr << s.ToString() << std::endl;
+        ingestion_query_track = new QueryTracker();
+        std::cout << "Ingesting workload (purely inserts) with " << name << "..." << std::endl;
+        ingestWorkload(db_monkey, _env, &options, &table_options, &write_options, &read_options, &flush_options, &env_options, &ingestion_wd, ingestion_query_track, running_stats_of);
+        if (!_env->layout_entries.empty()) printLevelSpans(db_monkey, name, running_stats_of);
+        s = ReopenDB(db_monkey, options, flush_options);
+        if (!s.ok()) std::cerr << s.ToString() << std::endl;
+        if (_env->monkey_load_only && !layout) {
+          zeroMonkeyBitsPerKeyOfNewLevels(db_monkey, bottom_up, &bpk_list, running_stats_of);
+          table_options.naive_monkey_bpk_list = bpk_list;
+          options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+          s = ReopenDB(db_monkey, options, flush_options);
+          if (!s.ok()) std::cerr << s.ToString() << std::endl;
+        }
+        get_iostats_context()->Reset();
+        get_perf_context()->Reset();
+        SetPerfLevel(rocksdb::PerfLevel::kEnableTime);
+        get_perf_context()->EnablePerLevelPerfContext();
+        QueryTracker *monkey_query_track = new QueryTracker();
+        db_monkey->GetOptions().statistics->Reset();
+        std::cout << "Executing workload (containing mixed operations) with " << name << "..." << std::endl;
+        runWorkload(db_monkey, _env, &options, &table_options, &write_options, &read_options, &flush_options, &env_options, &query_wd, monkey_query_track, running_stats_of);
+        SetPerfLevel(kDisable);
+        populateQueryTracker(monkey_query_track, db_monkey, table_options, _env, running_stats_of);
+        dumpStats(global_monkey_query_tracker, monkey_query_track); 
+        if (_env->verbosity > 1) {
+          std::string state;
+          db_monkey->GetProperty("rocksdb.cfstats-no-file-histogram", &state);
+          running_stats_of << state << std::endl;
+        }
+        running_stats_of << name << " sst hit : " << monkey_query_track->bloom_sst_miss_count << "\t " << name << " tp : " << monkey_query_track->bloom_sst_true_positive_count << std::endl;
+        bloom_false_positives = monkey_query_track->bloom_sst_hit_count - monkey_query_track->bloom_sst_true_positive_count;
+        running_stats_of << "accessed data blocks (" << name << "): " << monkey_query_track->data_block_read_count << std::endl;
+        running_stats_of << "read bytes (" << name << "): " << monkey_query_track->bytes_read << std::endl;
+        running_stats_of << "overall false positives (" << name << "): " << bloom_false_positives << std::endl;
+        printMissStats(db_monkey, name, monkey_query_track, 0, running_stats_of);
+        running_stats_of << std::fixed << std::setprecision(6) << "overall false positive rate (" << name << "): " << 
+          bloom_false_positives*100.0/(bloom_false_positives + monkey_query_track->bloom_sst_miss_count) << "%" << std::endl;
+        if (monkey_query_track->point_lookups_completed + monkey_query_track->zero_point_lookups_completed > 0) {
+          running_stats_of << std::fixed << std::setprecision(6) << "point query latency (" << name << "): " <<  static_cast<double>(monkey_query_track->point_lookups_cost +
+          monkey_query_track->zero_point_lookups_cost)/(monkey_query_track->point_lookups_completed + monkey_query_track->zero_point_lookups_completed)/1000000 << " (ms/query)" << std::endl;
+        }
+        if (monkey_query_track->inserts_completed + monkey_query_track->updates_completed + monkey_query_track->point_deletes_completed > 0) {
+          running_stats_of << std::fixed << std::setprecision(6) << "ingestion latency (" << name << "): " <<  static_cast<double>(monkey_query_track->inserts_cost +
+          monkey_query_track->updates_cost + monkey_query_track->point_deletes_cost)/(monkey_query_track->inserts_completed + monkey_query_track->updates_completed + monkey_query_track->point_deletes_completed)/1000000 << " (ms/ops)" << std::endl;
+        }
+        if (monkey_query_track->total_completed > 0) {
+          running_stats_of << std::fixed << std::setprecision(6) << "avg operation latency (" << name << "): " <<  static_cast<double>(monkey_query_track->workload_exec_time)/monkey_query_track->total_completed/1000000 << " (ms/ops)" << std::endl;
+        }
+        printBFBitsPerKey(db_monkey, running_stats_of);
+        delete monkey_query_track;
+        delete ingestion_query_track;
+        ingestion_query_track = NULL;
+        get_perf_context()->ClearPerLevelPerfContext();
+        CloseDB(db_monkey, flush_options);
+      }
+      options.level_compaction_dynamic_level_bytes = _env->level_compaction_dynamic_level_bytes;
+    }
+    };
+
+    if (_env->only_monkey) {
+      // rerun of Monkey alone in a finished run: the block cache comes from the
+      // index and filter size of RocksDB recorded by that run (--bcc_meta_bytes),
+      // so that it stays the same as for the other methods of the run
+      if (_env->bcc_metadata_ratio <= 0 || _env->bcc_metadata_bytes == 0) {
+        std::cerr << "--only_monkey needs --bcc_meta_ratio and --bcc_meta_bytes" << std::endl;
+        exit(1);
+      }
+      _env->block_cache_capacity = (int) ceil(_env->bcc_metadata_ratio * _env->bcc_metadata_bytes / 1024.0);
+      running_stats_of << "only Monkey\t block cache metadata (bytes): " << _env->bcc_metadata_bytes
+                       << "\t block cache (KB): " << _env->block_cache_capacity << std::endl;
+      delete ingestion_query_track;
+      ingestion_query_track = NULL;
+      run_monkey();
+      continue;
+    }
  
    
     QueryTracker *query_track = new QueryTracker();
@@ -185,7 +315,8 @@ int runExperiments(EmuEnv* _env) {
     
     // Run workload
     std::cout << "Ingesting workload (purely inserts) with default RocksDB..." << std::endl;
-    runWorkload(db, _env, &options, &table_options, &write_options, &read_options, &flush_options, &env_options, &ingestion_wd, ingestion_query_track, running_stats_of);
+    ingestWorkload(db, _env, &options, &table_options, &write_options, &read_options, &flush_options, &env_options, &ingestion_wd, ingestion_query_track, running_stats_of);
+    if (!_env->layout_entries.empty()) printLevelSpans(db, "rocksdb", running_stats_of);
     
     s = CloseDB(db, flush_options);
     assert(s.ok());
@@ -195,13 +326,24 @@ int runExperiments(EmuEnv* _env) {
 
     if (_env->bcc_metadata_ratio > 0) {
       // every method gets the same block cache: a multiple of the index and
-      // filter size of RocksDB (same bits-per-key for every file)
-      uint64_t metadata_bytes = getIndexAndFilterSize(db);
-      _env->block_cache_capacity = (int) ceil(_env->bcc_metadata_ratio * metadata_bytes / 1024.0);
-      running_stats_of << "index and filter size of RocksDB (bytes): " << metadata_bytes
-                       << "\t block cache (KB): " << _env->block_cache_capacity << std::endl;
+      // filter size of RocksDB (same bits-per-key for every file), or of the
+      // given size, so that the block cache can be kept across bits-per-key
+      uint64_t properties_bytes = getIndexAndFilterSize(db);
       CloseDB(db, flush_options);
-      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
+      uint64_t metadata_bytes = _env->bcc_metadata_bytes > 0 ? _env->bcc_metadata_bytes : properties_bytes;
+      if (!_env->sst_dump_path.empty()) {
+        metadata_bytes = getIndexAndFilterSizeBySstDump(_env->sst_dump_path, _env->path);
+        if (metadata_bytes == 0) {
+          std::cerr << "sst_dump failed: " << _env->sst_dump_path << " on " << _env->path << std::endl;
+          exit(1);
+        }
+        running_stats_of << "index and filter size of RocksDB by sst_dump (bytes): " << metadata_bytes << std::endl;
+      }
+      _env->block_cache_capacity = (int) ceil(_env->bcc_metadata_ratio * metadata_bytes / 1024.0);
+      running_stats_of << "index and filter size of RocksDB (bytes): " << properties_bytes
+                       << "\t block cache metadata (bytes): " << metadata_bytes
+                       << "\t block cache (KB): " << _env->block_cache_capacity << std::endl;
+      table_options.block_cache = NewLRUCache((uint64_t)_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       options.table_factory.reset(NewBlockBasedTableFactory(table_options));
       s = DB::Open(options, _env->path, &db);
       assert(s.ok());
@@ -232,14 +374,16 @@ int runExperiments(EmuEnv* _env) {
     uint32_t num_live_files = live_files.size();
 
     // see our paper for how we obtain this estimation and we maintain approximately 15 64-byte meta infor for each VersionStorageInfo instance
-    int estimated_extra_memory_for_mnemosyne = num_live_files * (64 * (64 + 4)/8) + (64 * 15);
+    // the window of each file has mnemosyne_plus_window_size entries (see below)
+    const int mnemosyne_plus_window_size = 16;
+    int estimated_extra_memory_for_mnemosyne = num_live_files * (mnemosyne_plus_window_size * (64 + 4)/8) + (64 * 15);
   
     dumpStats(&global_query_tracker, query_track);    // dump stat of each run into acmulative stat
     bloom_false_positives = query_track->bloom_sst_hit_count - query_track->bloom_sst_true_positive_count;
     running_stats_of << "accessed data blocks: " << query_track->data_block_read_count << std::endl;
     running_stats_of << "read bytes: " << query_track->bytes_read << std::endl;
     running_stats_of << "overall false positives: " << bloom_false_positives  << std::endl;
-    printFilterStats(db, "rocksdb", query_track, 0, running_stats_of);
+    printMissStats(db, "rocksdb", query_track, 0, running_stats_of);
     running_stats_of << std::fixed << std::setprecision(6) << "overall false positive rate: " << 
       bloom_false_positives*100.0/(bloom_false_positives + query_track->bloom_sst_miss_count) << "%" << std::endl;
     if (query_track->point_lookups_completed + query_track->zero_point_lookups_completed > 0) {
@@ -260,91 +404,15 @@ int runExperiments(EmuEnv* _env) {
     get_perf_context()->ClearPerLevelPerfContext();
     CloseDB(db, flush_options);
 
-    if (_env->run_monkey) {
-      // Monkey derives the bits-per-key of each level from the expected number of entries (same estimation as runtime_tput_exp)
-      long num_inserts = ingestion_wd.insert_num + query_wd.insert_num;
-      long space_amp = std::min((long)query_wd.update_num, (long)(num_inserts*(1.0 - 1.0/_env->size_ratio)));
-      // bottom-up fills the tree from the last level (dynamic level bytes), top-down fills it from level 1
-      for (bool bottom_up : {true, false}) {
-        std::string name = bottom_up ? "monkey-bottom-up" : "monkey-top-down";
-        QueryTracker *global_monkey_query_tracker = bottom_up ? &global_monkey_bottom_up_query_tracker : &global_monkey_top_down_query_tracker;
-
-        if (_env->block_cache_capacity == 0) {
-          ;// do nothing
-        } else {
-          table_options.block_cache.reset();
-          table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
-          ;// invoke manual block_cache
-        }
-
-        options.create_if_missing = true;
-        table_options.bpk_alloc_type = rocksdb::BitsPerKeyAllocationType::kNaiveMonkeyBpkAlloc;
-        table_options.modular_filters = false;
-        std::vector<double> bpk_list (_env->num_levels, _env->bits_per_key);
-        getNaiveMonkeyBitsPerKey(num_inserts + space_amp, floor(_env->buffer_size/_env->entry_size), _env->size_ratio, 
-                _env->level0_file_num_compaction_trigger, _env->bits_per_key, &bpk_list, bottom_up, false, running_stats_of);
-        table_options.naive_monkey_bpk_list = bpk_list;
-        options.table_factory.reset(NewBlockBasedTableFactory(table_options));
-        options.level_compaction_dynamic_level_bytes = bottom_up;
-        s = DB::Open(options, _env->path + "-" + name, &db_monkey);
-        if (!s.ok()) std::cerr << s.ToString() << std::endl;
-        ingestion_query_track = new QueryTracker();
-        std::cout << "Ingesting workload (purely inserts) with " << name << "..." << std::endl;
-        runWorkload(db_monkey, _env, &options, &table_options, &write_options, &read_options, &flush_options, &env_options, &ingestion_wd, ingestion_query_track, running_stats_of);
-        s = ReopenDB(db_monkey, options, flush_options);
-        if (!s.ok()) std::cerr << s.ToString() << std::endl;
-        get_iostats_context()->Reset();
-        get_perf_context()->Reset();
-        SetPerfLevel(rocksdb::PerfLevel::kEnableTime);
-        get_perf_context()->EnablePerLevelPerfContext();
-        QueryTracker *monkey_query_track = new QueryTracker();
-        db_monkey->GetOptions().statistics->Reset();
-        std::cout << "Executing workload (containing mixed operations) with " << name << "..." << std::endl;
-        runWorkload(db_monkey, _env, &options, &table_options, &write_options, &read_options, &flush_options, &env_options, &query_wd, monkey_query_track, running_stats_of);
-        SetPerfLevel(kDisable);
-        populateQueryTracker(monkey_query_track, db_monkey, table_options, _env, running_stats_of);
-        dumpStats(global_monkey_query_tracker, monkey_query_track); 
-        if (_env->verbosity > 1) {
-          std::string state;
-          db_monkey->GetProperty("rocksdb.cfstats-no-file-histogram", &state);
-          running_stats_of << state << std::endl;
-        }
-        running_stats_of << name << " sst hit : " << monkey_query_track->bloom_sst_miss_count << "\t " << name << " tp : " << monkey_query_track->bloom_sst_true_positive_count << std::endl;
-        bloom_false_positives = monkey_query_track->bloom_sst_hit_count - monkey_query_track->bloom_sst_true_positive_count;
-        running_stats_of << "accessed data blocks (" << name << "): " << monkey_query_track->data_block_read_count << std::endl;
-        running_stats_of << "read bytes (" << name << "): " << monkey_query_track->bytes_read << std::endl;
-        running_stats_of << "overall false positives (" << name << "): " << bloom_false_positives << std::endl;
-        printFilterStats(db_monkey, name, monkey_query_track, 0, running_stats_of);
-        running_stats_of << std::fixed << std::setprecision(6) << "overall false positive rate (" << name << "): " << 
-          bloom_false_positives*100.0/(bloom_false_positives + monkey_query_track->bloom_sst_miss_count) << "%" << std::endl;
-        if (monkey_query_track->point_lookups_completed + monkey_query_track->zero_point_lookups_completed > 0) {
-          running_stats_of << std::fixed << std::setprecision(6) << "point query latency (" << name << "): " <<  static_cast<double>(monkey_query_track->point_lookups_cost +
-          monkey_query_track->zero_point_lookups_cost)/(monkey_query_track->point_lookups_completed + monkey_query_track->zero_point_lookups_completed)/1000000 << " (ms/query)" << std::endl;
-        }
-        if (monkey_query_track->inserts_completed + monkey_query_track->updates_completed + monkey_query_track->point_deletes_completed > 0) {
-          running_stats_of << std::fixed << std::setprecision(6) << "ingestion latency (" << name << "): " <<  static_cast<double>(monkey_query_track->inserts_cost +
-          monkey_query_track->updates_cost + monkey_query_track->point_deletes_cost)/(monkey_query_track->inserts_completed + monkey_query_track->updates_completed + monkey_query_track->point_deletes_completed)/1000000 << " (ms/ops)" << std::endl;
-        }
-        if (monkey_query_track->total_completed > 0) {
-          running_stats_of << std::fixed << std::setprecision(6) << "avg operation latency (" << name << "): " <<  static_cast<double>(monkey_query_track->workload_exec_time)/monkey_query_track->total_completed/1000000 << " (ms/ops)" << std::endl;
-        }
-        printBFBitsPerKey(db_monkey, running_stats_of);
-        delete monkey_query_track;
-        delete ingestion_query_track;
-        ingestion_query_track = NULL;
-        get_perf_context()->ClearPerLevelPerfContext();
-        CloseDB(db_monkey, flush_options);
-      }
-      options.level_compaction_dynamic_level_bytes = _env->level_compaction_dynamic_level_bytes;
-    }
+    run_monkey();
 
 
     if (_env->block_cache_capacity == 0) {
       ;// do nothing
     } else {
       table_options.block_cache.reset();
-      //table_options.block_cache = NewLRUCache(std::max(_env->block_cache_capacity*1024, estimated_extra_memory_for_mnemosyne) - estimated_extra_memory_for_mnemosyne, -1, false, _env->block_cache_high_priority_ratio);
-      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
+      //table_options.block_cache = NewLRUCache(std::max((uint64_t)_env->block_cache_capacity*1024, (uint64_t)estimated_extra_memory_for_mnemosyne) - estimated_extra_memory_for_mnemosyne, -1, false, _env->block_cache_high_priority_ratio);
+      table_options.block_cache = NewLRUCache((uint64_t)_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       ;// invoke manual block_cache
     }
 
@@ -359,10 +427,16 @@ int runExperiments(EmuEnv* _env) {
     if (!s.ok()) std::cerr << s.ToString() << std::endl;
     ingestion_query_track = new QueryTracker();
     std::cout << "Ingesting workload (purely inserts) with mnemosyne..." << std::endl;
-    runWorkload(db_mnemosyne, _env, &options, &table_options, &write_options, &read_options, &flush_options, &env_options, &ingestion_wd, ingestion_query_track, running_stats_of);
+    ingestWorkload(db_mnemosyne, _env, &options, &table_options, &write_options, &read_options, &flush_options, &env_options, &ingestion_wd, ingestion_query_track, running_stats_of);
+    if (!_env->layout_entries.empty()) printLevelSpans(db_mnemosyne, "mnemosyne", running_stats_of);
     s = ReopenDB(db_mnemosyne, options, flush_options);
-    std::string copy_cmd = "mkdir -p " + _env->path + "-mnemosyne-plus/ && cp " + _env->path + "-mnemosyne/* " + _env->path + "-mnemosyne-plus/";
-    system(copy_cmd.c_str());
+    // "dir/." and not "dir/*": with tens of thousands of SST files the expanded list
+    // can exceed ARG_MAX, and Mnemosyne+ would then open a new, empty database
+    std::string copy_cmd = "mkdir -p " + _env->path + "-mnemosyne-plus/ && cp -r " + _env->path + "-mnemosyne/. " + _env->path + "-mnemosyne-plus/";
+    if (system(copy_cmd.c_str()) != 0) {
+      std::cerr << "failed to copy the database of Mnemosyne for Mnemosyne+: " << copy_cmd << std::endl;
+      exit(1);
+    }
     if (!s.ok()) std::cerr << s.ToString() << std::endl;
     get_iostats_context()->Reset();
     get_perf_context()->Reset();
@@ -391,7 +465,7 @@ int runExperiments(EmuEnv* _env) {
     running_stats_of << "accessed data blocks (mnemosyne): " << mnemosyne_query_track->data_block_read_count << std::endl;
     running_stats_of << "read bytes (mnemosyne): " << mnemosyne_query_track->bytes_read << std::endl;
     running_stats_of << "overall false positives (mnemosyne): " << bloom_false_positives << std::endl;
-    printFilterStats(db_mnemosyne, "mnemosyne", mnemosyne_query_track, 0, running_stats_of);
+    printMissStats(db_mnemosyne, "mnemosyne", mnemosyne_query_track, 0, running_stats_of);
     running_stats_of << std::fixed << std::setprecision(6) << "overall false positive rate (mnemosyne): " << 
       bloom_false_positives*100.0/(bloom_false_positives + mnemosyne_query_track->bloom_sst_miss_count) << "%" << std::endl;
     if (mnemosyne_query_track->point_lookups_completed + mnemosyne_query_track->zero_point_lookups_completed > 0) {
@@ -418,7 +492,7 @@ int runExperiments(EmuEnv* _env) {
       ;// do nothing
     } else {
       table_options.block_cache.reset();
-      table_options.block_cache = NewLRUCache(std::max(_env->block_cache_capacity*1024, estimated_extra_memory_for_mnemosyne) - estimated_extra_memory_for_mnemosyne, -1, false, _env->block_cache_high_priority_ratio);
+      table_options.block_cache = NewLRUCache(std::max((uint64_t)_env->block_cache_capacity*1024, (uint64_t)estimated_extra_memory_for_mnemosyne) - estimated_extra_memory_for_mnemosyne, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       ;// invoke manual block_cache
     }
 
@@ -429,7 +503,7 @@ int runExperiments(EmuEnv* _env) {
     table_options.no_filter_optimize_for_level0 = false;
     options.point_reads_track_method = rocksdb::PointReadsTrackMethod::kDynamicCompactionAwareTrack;
     options.table_factory.reset(NewBlockBasedTableFactory(table_options));
-    options.track_point_read_number_window_size = 16;
+    options.track_point_read_number_window_size = mnemosyne_plus_window_size;
     s = DB::Open(options, _env->path + "-mnemosyne-plus", &db_mnemosyne_plus);
     //if (!s.ok()) std::cerr << s.ToString() << std::endl;
     //ingestion_query_track = new QueryTracker();
@@ -461,7 +535,7 @@ int runExperiments(EmuEnv* _env) {
     running_stats_of << "read bytes (mnemosyne-plus): " << mnemosyne_plus_query_track->bytes_read << std::endl;
     running_stats_of << "used data blocks (mnemosyne-plus): " << mnemosyne_plus_query_track->data_block_read_count << std::endl;
     running_stats_of << "overall false positives (mnemosyne-plus): " << bloom_false_positives << std::endl;
-    printFilterStats(db_mnemosyne_plus, "mnemosyne-plus", mnemosyne_plus_query_track, 0, running_stats_of);
+    printMissStats(db_mnemosyne_plus, "mnemosyne-plus", mnemosyne_plus_query_track, 0, running_stats_of);
     running_stats_of << std::fixed << std::setprecision(6) << "overall false positive rate (mnemosyne-plus): " << 
       bloom_false_positives*100.0/(bloom_false_positives + mnemosyne_plus_query_track->bloom_sst_miss_count) << "%" << std::endl;
     if (mnemosyne_plus_query_track->point_lookups_completed + mnemosyne_plus_query_track->zero_point_lookups_completed > 0) {
@@ -491,6 +565,7 @@ int runExperiments(EmuEnv* _env) {
     // separately because its SST files carry filter units instead of the
     // regular filter. Memory: units are kept outside the block cache, so the
     // block cache is shrunk by the unit memory budget (bits_per_key x #keys)
+    // and by the segment metadata (#segments x --ebf_seg_meta_bytes)
     // to keep the total memory equal to the baseline, where filters live in
     // the block cache (disable with --ebf_keep_bcc).
     // ------------------------------------------------------------------
@@ -502,7 +577,7 @@ int runExperiments(EmuEnv* _env) {
       BlockBasedTableOptions ebf_table_options = table_options;
       configElasticBF(_env, &ebf_table_options);
       if (_env->block_cache_capacity != 0) {
-        ebf_table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
+        ebf_table_options.block_cache = NewLRUCache((uint64_t)_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       }
       ebf_options.table_factory.reset(NewBlockBasedTableFactory(ebf_table_options));
       ebf_options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
@@ -511,9 +586,11 @@ int runExperiments(EmuEnv* _env) {
       assert(s.ok());
       ingestion_query_track = new QueryTracker();
       std::cout << "Ingesting workload (purely inserts) with ElasticBF..." << std::endl;
-      runWorkload(db_elasticbf, _env, &ebf_options, &ebf_table_options, &write_options, &read_options, &flush_options, &env_options, &ingestion_wd, ingestion_query_track, running_stats_of);
+      ingestWorkload(db_elasticbf, _env, &ebf_options, &ebf_table_options, &write_options, &read_options, &flush_options, &env_options, &ingestion_wd, ingestion_query_track, running_stats_of);
+      if (!_env->layout_entries.empty()) printLevelSpans(db_elasticbf, "elasticbf", running_stats_of);
       s = BackgroundJobMayAllCompelte(db_elasticbf);
       uint64_t ebf_budget_bytes = getElasticBFBudgetBytes(ebf_options);
+      uint64_t ebf_seg_meta_bytes = getElasticBFNumSegments(ebf_options) * _env->ebf_seg_meta_bytes;
       CloseDB(db_elasticbf, flush_options);
       delete ingestion_query_track;
       ingestion_query_track = NULL;
@@ -521,10 +598,11 @@ int runExperiments(EmuEnv* _env) {
       if (_env->block_cache_capacity != 0) {
         uint64_t bcc = (uint64_t)_env->block_cache_capacity*1024;
         if (!_env->ebf_keep_block_cache) {
-          bcc = bcc > ebf_budget_bytes ? bcc - ebf_budget_bytes : 0;
+          uint64_t charged = ebf_budget_bytes + ebf_seg_meta_bytes;
+          bcc = bcc > charged ? bcc - charged : 0;
         }
-        running_stats_of << "elasticbf unit memory budget (bytes): " << ebf_budget_bytes << "\t block cache (bytes): " << bcc << std::endl;
-        ebf_table_options.block_cache = NewLRUCache(bcc, -1, false, _env->block_cache_high_priority_ratio);
+        running_stats_of << "elasticbf unit memory budget (bytes): " << ebf_budget_bytes << "\t segment metadata (bytes): " << ebf_seg_meta_bytes << "\t block cache (bytes): " << bcc << std::endl;
+        ebf_table_options.block_cache = NewLRUCache(bcc, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       }
       ebf_table_options.elastic_bf_manager.reset();
       ebf_options.table_factory.reset(NewBlockBasedTableFactory(ebf_table_options));
@@ -568,7 +646,7 @@ int runExperiments(EmuEnv* _env) {
         if (GetElasticBFStatistics(ebf_options.table_factory.get(), &ebf_st).ok()) {
           ebf_unit_loads = ebf_st.unit_loads;
         }
-        printFilterStats(db_elasticbf, "elasticbf", elasticbf_query_track, ebf_unit_loads, running_stats_of);
+        printMissStats(db_elasticbf, "elasticbf", elasticbf_query_track, ebf_unit_loads, running_stats_of);
       }
       running_stats_of << std::fixed << std::setprecision(6) << "overall false positive rate (elasticbf): " <<
         bloom_false_positives*100.0/(bloom_false_positives + elasticbf_query_track->bloom_sst_miss_count) << "%" << std::endl;
@@ -601,7 +679,7 @@ int runExperiments(EmuEnv* _env) {
       BlockBasedTableOptions shamba_table_options = table_options;
       configShamba(_env, &shamba_options, &shamba_table_options);
       if (_env->block_cache_capacity != 0) {
-        shamba_table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
+        shamba_table_options.block_cache = NewLRUCache((uint64_t)_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       }
       shamba_options.table_factory.reset(NewBlockBasedTableFactory(shamba_table_options));
       shamba_options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
@@ -610,7 +688,8 @@ int runExperiments(EmuEnv* _env) {
       assert(s.ok());
       ingestion_query_track = new QueryTracker();
       std::cout << "Ingesting workload (purely inserts) with SHaMBa..." << std::endl;
-      runWorkload(db_shamba, _env, &shamba_options, &shamba_table_options, &write_options, &read_options, &flush_options, &env_options, &ingestion_wd, ingestion_query_track, running_stats_of);
+      ingestWorkload(db_shamba, _env, &shamba_options, &shamba_table_options, &write_options, &read_options, &flush_options, &env_options, &ingestion_wd, ingestion_query_track, running_stats_of);
+      if (!_env->layout_entries.empty()) printLevelSpans(db_shamba, "shamba", running_stats_of);
       s = ReopenDB(db_shamba, shamba_options, flush_options);
       if (!s.ok()) std::cerr << s.ToString() << std::endl;
       get_iostats_context()->Reset();
@@ -634,7 +713,7 @@ int runExperiments(EmuEnv* _env) {
       running_stats_of << "accessed data blocks (shamba): " << shamba_query_track->data_block_read_count << std::endl;
       running_stats_of << "read bytes (shamba): " << shamba_query_track->bytes_read << std::endl;
       running_stats_of << "overall false positives (shamba): " << bloom_false_positives << std::endl;
-      printFilterStats(db_shamba, "shamba", shamba_query_track, 0, running_stats_of);
+      printMissStats(db_shamba, "shamba", shamba_query_track, 0, running_stats_of);
       running_stats_of << std::fixed << std::setprecision(6) << "overall false positive rate (shamba): " <<
         bloom_false_positives*100.0/(bloom_false_positives + shamba_query_track->bloom_sst_miss_count) << "%" << std::endl;
       if (shamba_query_track->point_lookups_completed + shamba_query_track->zero_point_lookups_completed > 0) {
@@ -666,7 +745,7 @@ int runExperiments(EmuEnv* _env) {
       ;// do nothing
     } else {
       table_options.block_cache.reset();
-      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
+      table_options.block_cache = NewLRUCache((uint64_t)_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       ;// invoke manual block_cache
     }
   }
@@ -728,9 +807,15 @@ int parse_arguments2(int argc, char *argv[], EmuEnv* _env) {
   args::ValueFlag<std::string> shamba_skip_cmd(group4, "shamba_skip", "SHaMBa module skipping: none (SHaMBa-eq), P (may skip the modules after the first one) or F (may also skip the whole filter) [def: P]", {"shamba_skip"});
   args::ValueFlag<double> shamba_th1_cmd(group4, "shamba_th1", "SHaMBa utility threshold below which the whole filter is skipped [def: 0.01]", {"shamba_th1"});
   args::ValueFlag<double> shamba_th2_cmd(group4, "shamba_th2", "SHaMBa utility threshold below which the modules after the first one are skipped [def: 0.02]", {"shamba_th2"});
+  args::Flag monkey_load_only_cmd(group4, "monkey_load_only", "Monkey's levels are sized from the keys of the load phase only, levels added later get 0", {"monkey_load_only"});
+  args::ValueFlag<std::string> layout_entries_cmd(group4, "layout_entries", "Load each level directly instead of ingesting through compactions: comma-separated entries of each level, top (first non-empty level) to bottom (last level); the inserts of --iwp fill them from the last level up, and auto compactions are disabled [def: off]", {"layout_entries"});
+  args::Flag only_monkey_cmd(group4, "only_monkey", "Only run Monkey, with the block cache from --bcc_meta_ratio and --bcc_meta_bytes", {"only_monkey"});
   args::Flag no_pin_cmd(group4, "no_pin", "Do not pin any index or filter block in the block cache", {"no_pin"});
   args::Flag no_compression_cmd(group4, "no_compression", "Store SST files uncompressed", {"no_compression"});
   args::ValueFlag<double> bcc_meta_ratio_cmd(group4, "bcc_meta_ratio", "Block cache = this ratio x index and filter size of RocksDB after ingestion, for every method (overrides --BCC) [def: 0, off]", {"bcc_meta_ratio"});
+  args::ValueFlag<uint64_t> bcc_meta_bytes_cmd(group4, "bcc_meta_bytes", "Index and filter size (bytes) that --bcc_meta_ratio multiplies instead of the one of RocksDB [def: 0, measured]", {"bcc_meta_bytes"});
+  args::ValueFlag<std::string> sst_dump_path_cmd(group4, "sst_dump_path", "sst_dump binary that measures the size that --bcc_meta_ratio multiplies [def: table properties of the open database]", {"sst_dump_path"});
+  args::ValueFlag<uint32_t> ebf_seg_meta_bytes_cmd(group4, "ebf_seg_meta_bytes", "ElasticBF: also shrink the block cache by this many bytes per segment, for the segment metadata kept in memory [def: 0]", {"ebf_seg_meta_bytes"});
   args::Flag print_sst_stat_cmd(group4, "print_sst_stat", "print the stat of SST files", {"ps", "print_sst"});
   args::Flag dump_query_stats_cmd(group4, "dump_query_stats", "print the stats of queries", {"dqs", "dump_query_stats"});
 
@@ -803,8 +888,25 @@ int parse_arguments2(int argc, char *argv[], EmuEnv* _env) {
     return 1;
   }
   _env->no_pinning = no_pin_cmd ? true : false;
+  _env->monkey_load_only = monkey_load_only_cmd ? true : false;
+  _env->only_monkey = only_monkey_cmd ? true : false;
+  _env->layout_entries.clear();
+  if (layout_entries_cmd) {
+    std::stringstream ss(args::get(layout_entries_cmd));
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+      if (!item.empty()) _env->layout_entries.push_back(std::stoull(item));
+    }
+    if (_env->layout_entries.empty() || _env->layout_entries.size() + 1 > (size_t)_env->num_levels) {
+      std::cerr << "--layout_entries needs 1 to " << _env->num_levels - 1 << " levels" << std::endl;
+      return 1;
+    }
+  }
   _env->no_compression = no_compression_cmd ? true : false;
   _env->bcc_metadata_ratio = bcc_meta_ratio_cmd ? args::get(bcc_meta_ratio_cmd) : 0.0;
+  _env->bcc_metadata_bytes = bcc_meta_bytes_cmd ? args::get(bcc_meta_bytes_cmd) : 0;
+  _env->sst_dump_path = sst_dump_path_cmd ? args::get(sst_dump_path_cmd) : "";
+  _env->ebf_seg_meta_bytes = ebf_seg_meta_bytes_cmd ? args::get(ebf_seg_meta_bytes_cmd) : 0;
   _env->shamba_util_threshold_1 = shamba_th1_cmd ? args::get(shamba_th1_cmd) : 0.01;
   _env->shamba_util_threshold_2 = shamba_th2_cmd ? args::get(shamba_th2_cmd) : 0.02;
 

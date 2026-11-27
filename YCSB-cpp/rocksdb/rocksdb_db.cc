@@ -341,7 +341,7 @@ void RocksdbDB::GetOptions(const utils::Properties &props, rocksdb::Options *opt
     rocksdb::BlockBasedTableOptions table_options;
     size_t cache_size = std::stoul(props.GetProperty(PROP_CACHE_SIZE, PROP_CACHE_SIZE_DEFAULT));
     if (cache_size > 0) {
-      block_cache = rocksdb::NewLRUCache(cache_size);
+      block_cache = rocksdb::NewLRUCache(cache_size, 0);  // 0 shard bits: a single shard
       table_options.block_cache = block_cache;
     }
 #if ROCKSDB_MAJOR < 8

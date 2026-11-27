@@ -209,7 +209,7 @@ int runExperiments(EmuEnv* _env) {
       ;// do nothing
     } else {
       table_options.block_cache.reset();
-      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
+      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       ;// invoke manual block_cache
     }
     options.table_factory.reset(NewBlockBasedTableFactory(table_options));
@@ -256,7 +256,7 @@ int runExperiments(EmuEnv* _env) {
       ;// do nothing
     } else {
       table_options.block_cache.reset();
-      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
+      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       ;// invoke manual block_cache
     }
     options.table_factory.reset(NewBlockBasedTableFactory(table_options));
@@ -301,7 +301,7 @@ int runExperiments(EmuEnv* _env) {
       ;// do nothing
     } else {
       table_options.block_cache.reset();
-      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, -1, false, _env->block_cache_high_priority_ratio);
+      table_options.block_cache = NewLRUCache(_env->block_cache_capacity*1024, BLOCK_CACHE_NUM_SHARD_BITS, false, _env->block_cache_high_priority_ratio);
       ;// invoke manual block_cache
     }
     createDbWithOptBpk(_env, db, db_optimal, &options, &table_options, &write_options, &read_options, &flush_options, &env_options, db_stats, running_stats_of);

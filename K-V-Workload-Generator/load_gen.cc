@@ -193,6 +193,7 @@ void generate_workload() {
     long _effective_ingestion_count = 0; // insert = +1 ; update = 0 ; point_delete = -1 ; range_delete = -x
     int choice_domain = 6;
     int flag = 0;
+    bool range_pool_sorted = false;
 
     
     uint32_t num_char = (std::string(Key::key_alphanum)).size();
@@ -613,8 +614,10 @@ void generate_workload() {
                 // for (int i = 0; i < insert_pool.size(); ++i)
                 //     std::cout << insert_pool[i] << ' ';
                 // std::cout << std::endl;
-                if(!sorted){
-                    sort(insert_pool.begin(), insert_pool.end()); 
+                if(!sorted && !range_pool_sorted){
+                    sort(insert_pool.begin(), insert_pool.end());
+                    // the pool of a read-only workload never changes, so one sort is enough
+                    range_pool_sorted = (insert_count + update_count + point_delete_count + range_delete_count == 0);
 	                //sorted = true; //if the number of range queries increases by a lot, this might be a problem in terms of execution speed!!!
                 }
                 start_key = insert_pool[start_index];

@@ -60,12 +60,53 @@ void printBFBitsPerKey(DB *db, ofstream &of);
 void configElasticBF(const EmuEnv* _env, BlockBasedTableOptions* table_op);
 void printElasticBFStats(const Options& op, ofstream &of);
 uint64_t getElasticBFBudgetBytes(const Options& op);
+uint64_t getElasticBFNumSegments(const Options& op);
 // SHaMBa helper
 void configShamba(const EmuEnv* _env, Options* op, BlockBasedTableOptions* table_op);
 // filter miss and false positive helpers
 uint64_t getIndexAndFilterSize(DB* db);
+// Same size as measured by the sst_dump binary from the SST files of db_path; 0 on failure.
+uint64_t getIndexAndFilterSizeBySstDump(const std::string& sst_dump_path, const std::string& db_path);
+// Monkey: levels that the load phase did not populate get 0 bits-per-key
+// Monkey's optimal bits-per-key with the levels sized from the keys of the load phase
+void getMonkeyBitsPerKeyOfLoadPhase(size_t num_entries, size_t num_entries_per_table, double size_ratio, size_t max_files_in_L0,
+    double overall_bits_per_key, std::vector<double>* bpk_list, bool dynamic_cmpct, ofstream &of);
+void zeroMonkeyBitsPerKeyOfNewLevels(DB* db, bool dynamic_cmpct, std::vector<double>* bpk_list, ofstream &of);
+// Monkey's optimal bits-per-key for the given entries of each level (index = level, L0 gets
+// overall_bits_per_key and no share of the budget); prints the levels with label
+void solveMonkeyBitsPerKey(const std::vector<double>& level_entries, double overall_bits_per_key,
+    std::vector<double>* bpk_list, const std::string& label, ofstream &of);
+// Key span experiment: the levels that --layout_entries fills, the last level at the bottom
+std::vector<int> layoutLevels(const EmuEnv* _env);
+// Puts the inserts of wd in the levels of --layout_entries directly, from the last level up:
+// for each level, the next inserts go to L0 and CompactFiles moves them to that level.
+// Needs auto compactions disabled. Returns a non-OK status on failure.
+Status loadLevelLayout(DB* db, const EmuEnv* _env, const Options& op, const WriteOptions& write_op,
+    const FlushOptions& flush_op, const WorkloadDescriptor* wd, ofstream &of);
+// Ingests wd: loadLevelLayout with --layout_entries, runWorkload otherwise. Exits on failure.
+void ingestWorkload(DB* db, const EmuEnv* _env, Options *op, const BlockBasedTableOptions *table_op,
+    const WriteOptions *write_op, const ReadOptions *read_op, const FlushOptions *flush_op,
+    EnvOptions* env_op, const WorkloadDescriptor *wd, QueryTracker *query_track, ofstream &of);
+// Key span of every non-empty level, as a fraction of the key space of the workload
+// generator (keys of [0-9A-Za-z], ordered by their first characters):
+//   "level span (<name>): L<i>=<entries>:<min>:<max>:<covered> ..." where covered is the
+//   sum of the key ranges of the files of the level
+void printLevelSpans(DB* db, const std::string& name, ofstream &of);
+// block cache misses of the query phase, read from RocksDB's LOG
+struct RocksDBLogMisses {
+  uint64_t data;
+  uint64_t index;
+  uint64_t filter;
+};
+RocksDBLogMisses readMissesFromRocksDBLog(DB* db, const std::string& name, ofstream &of);
 void printFilterStats(DB* db, const std::string& name, const QueryTracker* track,
-                      uint64_t extra_filter_misses, ofstream &of);
+                      const RocksDBLogMisses& log_misses, uint64_t extra_filter_misses, ofstream &of);
+// block cache miss (data, index, filter) and metadata helper
+void printCacheStats(DB* db, const std::string& name, const QueryTracker* track,
+                     const RocksDBLogMisses& log_misses, uint64_t extra_filter_misses, ofstream &of);
+// reads the misses from RocksDB's LOG, then prints the two lines above
+void printMissStats(DB* db, const std::string& name, const QueryTracker* track,
+                    uint64_t extra_filter_misses, ofstream &of);
 
 void printEmulationOutput(const EmuEnv* _env, const QueryTracker *track, ofstream & of, uint16_t n = 1);
 
