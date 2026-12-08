@@ -43,6 +43,8 @@ def format_count(value, _pos=None):
 
 
 def format_file_size(value):
+    if value >= 1 << 30:
+        return '%gGB' % (value / (1 << 30))
     if value >= 1 << 20:
         return '%gMB' % (value / (1 << 20))
     return '%gKB' % (value / (1 << 10))

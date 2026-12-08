@@ -13,9 +13,9 @@ set -e
 E=1024
 # 4 KB data blocks
 B=4
-# 1 MB memtable and SST files
-M=1048576
-F=1048576
+# 1 MB memtable and SST files, unless FILE_SIZE (bytes) is set
+M="${FILE_SIZE:-1048576}"
+F="${FILE_SIZE:-1048576}"
 T=10
 bpk_list=("${BPK:-12}")
 # proportion of zero-result lookups; must be in Z_LIST of

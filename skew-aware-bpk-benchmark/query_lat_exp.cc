@@ -179,6 +179,15 @@ int runExperiments(EmuEnv* _env) {
     QueryTracker *ingestion_query_track = new QueryTracker();   // stats tracker for each run
     options.statistics = ROCKSDB_NAMESPACE::CreateDBStatistics();
 
+    // with --dd, a method's database is deleted once its lookups are done, so that at
+    // most two (Mnemosyne and its copy for Mnemosyne+) are kept at a time; no method
+    // reads another's database after its own lookups
+    auto destroy_done = [&](const std::string& db_path) {
+      if (!_env->destroy) return;
+      Status ds = DestroyDB(db_path, options);
+      if (!ds.ok()) running_stats_of << ds.ToString() << std::endl;
+    };
+
     auto run_monkey = [&]() {
     if (_env->run_monkey) {
       // Monkey derives the bits-per-key of each level from the expected number of entries (same estimation as runtime_tput_exp)
@@ -281,6 +290,7 @@ int runExperiments(EmuEnv* _env) {
         ingestion_query_track = NULL;
         get_perf_context()->ClearPerLevelPerfContext();
         CloseDB(db_monkey, flush_options);
+        destroy_done(_env->path + "-" + name);
       }
       options.level_compaction_dynamic_level_bytes = _env->level_compaction_dynamic_level_bytes;
     }
@@ -403,6 +413,7 @@ int runExperiments(EmuEnv* _env) {
     ReopenDB(db, options, flush_options);
     get_perf_context()->ClearPerLevelPerfContext();
     CloseDB(db, flush_options);
+    destroy_done(_env->path);
 
     run_monkey();
 
@@ -487,6 +498,7 @@ int runExperiments(EmuEnv* _env) {
     delete ingestion_query_track;
     ingestion_query_track = NULL;
     CloseDB(db_mnemosyne, flush_options);
+    destroy_done(_env->path + "-mnemosyne");
 
     if (_env->block_cache_capacity == 0) {
       ;// do nothing
@@ -559,6 +571,7 @@ int runExperiments(EmuEnv* _env) {
     delete mnemosyne_plus_query_track;
 
     CloseDB(db_mnemosyne_plus, flush_options);
+    destroy_done(_env->path + "-mnemosyne-plus");
 
     // ------------------------------------------------------------------
     // ElasticBF (Li et al., USENIX ATC'19). The database has to be ingested
@@ -665,6 +678,7 @@ int runExperiments(EmuEnv* _env) {
       printElasticBFStats(ebf_options, running_stats_of);
       delete elasticbf_query_track;
       CloseDB(db_elasticbf, flush_options);
+      destroy_done(_env->path + "-elasticbf");
     }
 
     // ------------------------------------------------------------------
@@ -736,6 +750,7 @@ int runExperiments(EmuEnv* _env) {
       ingestion_query_track = NULL;
       get_perf_context()->ClearPerLevelPerfContext();
       CloseDB(db_shamba, flush_options);
+      destroy_done(_env->path + "-shamba");
     }
 
     running_stats_of << "End of experiment run: " << i+1 << std::endl;
