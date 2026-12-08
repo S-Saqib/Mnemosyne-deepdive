@@ -19,9 +19,10 @@ allocates by level from the tree's shape alone. Later work made the allocation
 workload-aware. ElasticBF~\cite{li2019elasticbf} splits filters into small units and loads
 more units for hot segments at run time. SHaMBa~\cite{mun2022shamba} splits each filter
 into modules and lets lookups skip modules of filters that have not been useful, which
-targets memory pressure. Most recently, Mnemosyne~\cite{zhu2025mnemosyne} collects accurate
-per-file access statistics and allocates bits-per-key per file, with a variant
-(Mnemosyne$^{+}$) that also tracks recent point reads.
+targets memory pressure. Most recently, Mnemosyne~\cite{zhu2025mnemosyne} recomputes a
+level-aware allocation every time a flush or compaction writes a file, and its
+workload-aware mode (Mnemosyne$^{+}$ here) allocates bits-per-key per file from accurate
+per-file lookup statistics.
 
 \textbf{The comparison problem.}
 Each of these papers was evaluated in its own code base and with its own assumptions.
@@ -36,8 +37,8 @@ change the answer? And does the answer depend on how the database was filled?
 
 \textbf{This paper.}
 We answer these questions with an experimental study of six filter memory allocation
-methods (seven configurations), all implemented in the same RocksDB~8.9.1 code base and
-run on the same workloads at equal total memory. We make three methodological choices
+methods (nine configurations), all implemented in the same RocksDB~8.9.1 code base and
+run on the same workloads at equal total memory. We make four methodological choices
 that set this study apart:
 \begin{itemize}
 \item \emph{Equal total memory.} Each method gets a memory budget that is a multiple of
@@ -50,45 +51,52 @@ false-positive data reads or loses it by evicting metadata.
 \item \emph{Controlled tree layouts.} Besides the usual random-order load, we build
 trees in which each level covers a chosen part of the key range, and trees filled the way
 db\_bench's \texttt{fillseq}, \texttt{filluniquerandom} and \texttt{fillrandom}
-benchmarks fill them. This tests the assumption, shared by every method, that every
-level spans the whole key range.
+benchmarks fill them, plus a mostly sequential fill. This tests the assumption, shared by every
+method, that every level spans the whole key range.
+\item \emph{The same cache state for every method.} Every method starts its query phase
+with an empty block cache. The code we started from left some methods warm and others
+cold, which changed their misses by up to 33\%.
 \end{itemize}
 
 \textbf{Contributions and findings.}
 We make the following contributions.
 \begin{enumerate}
-\item A common implementation and harness for RocksDB, Monkey (bottom-up and top-down
-level construction), Mnemosyne, Mnemosyne$^{+}$, ElasticBF and SHaMBa, with an
+\item A common implementation and harness for RocksDB (with and without partitioned
+metadata), Monkey (bottom-up and top-down level construction, and a coverage-aware
+variant we propose), Mnemosyne, Mnemosyne$^{+}$, ElasticBF and SHaMBa, with an
 equal-memory rule and per-block-type miss accounting (\S\ref{sec:method}).
-\item Ten experiment families covering the lookup mix and bits-per-key, lookup skew, the
-memory budget, SST and block size, the key span of levels, the fill order, and range and
-write mixes (\S\ref{sec:results}).
+\item Fourteen experiment families covering the lookup mix and bits-per-key, the cache
+state, lookup skew, the memory budget, SST and block size, the key span of levels, the
+fill order, filter rebuilds, write-heavy mixes, range and read:write mixes, parameter
+sensitivity, scale, SSD latency and YCSB (\S\ref{sec:results}).
 \item The following findings, among others:
 \begin{enumerate}[label=(F\arabic*),leftmargin=2.2em]
-\item With a block cache twice the size of the metadata and 12 or more bits-per-key, the
-data blocks that existing lookups must read make up at least 94\% of all misses whenever
-at least 20\% of lookups find their key. Filter tuning matters only for
-zero-result-heavy workloads or low bits-per-key (\S\ref{sec:res:baseline}).
-\item Level-aware allocation (Monkey) removes 24--60\% of false-positive reads. Per-file,
-workload-aware allocation (Mnemosyne) matches it but does not beat it when filters are
-built before any lookup is seen (\S\ref{sec:res:baseline}, \S\ref{sec:res:mnemosyne}).
+\item With a block cache of 1.5X the metadata or more and 12 or more bits-per-key,
+RocksDB, Monkey and Mnemosyne are within 1.4\% of each other unless nearly all lookups
+are zero-result. Filter tuning matters for zero-result-heavy workloads or low
+bits-per-key, where level-aware allocation halves the FPR and saves 6--30\% of the misses
+(\S\ref{sec:res:baseline}).
+\item The allocation must follow the tree. Recomputing it at every compaction
+(Mnemosyne) cuts lookup misses by 33--58\% under writes, while a Monkey allocation fixed
+at load time goes stale. Per-file lookup statistics (Mnemosyne$^{+}$) did not help in any
+experiment, because filters are only rebuilt by compactions (\S\ref{sec:res:mnemosyne}).
 \item ElasticBF and SHaMBa help only in their target regimes: low bits-per-key with skew,
-or memory pressure. Elsewhere they add up to 44\% more misses (\S\ref{sec:res:baseline},
-\S\ref{sec:res:skew}, \S\ref{sec:res:memory}).
-\item Under a tight budget, small SST files or large data blocks, index blocks, not
-filters, cause most avoidable misses. Method rankings then follow the memory footprint of
-each method, not the quality of its allocation (\S\ref{sec:res:memory}, \S\ref{sec:res:layout}).
-\item The share of the key space each level covers changes zero-result lookup costs by
-up to $5\times$ for the same allocation. Real fill orders produce such layouts: even
-random insertion leaves upper levels covering 3--86\% of the key space
-(\S\ref{sec:res:span}, \S\ref{sec:res:fill}).
-\item Whether a method's block cache is still warm from loading the database or starts
-empty can change its misses by up to 33\%. This is enough to reverse rankings
-(\S\ref{sec:res:warm}).
+or memory below the metadata size. Elsewhere they add up to 43\% more misses, and their
+parameters change their misses by up to $2\times$ (\S\ref{sec:res:baseline},
+\S\ref{sec:res:skew}, \S\ref{sec:res:sens}).
+\item Around 1X memory, with small SST files or with large data blocks, index blocks, not
+filters, cause most avoidable misses. Rankings then follow each method's cached
+footprint, and partitioned metadata does not help at equal memory
+(\S\ref{sec:res:memory}, \S\ref{sec:res:layout}).
+\item The share of the key space each level covers halves or doubles zero-result lookup
+costs for the same allocation, and real fill orders produce such layouts. Weighting
+levels by coverage is sound but changes nothing in leveled trees, whose last level holds
+most keys (\S\ref{sec:res:span}, \S\ref{sec:res:fill}).
+\item Caches left warm by loading hold mostly metadata of deleted files, which changes
+misses by up to 33\% and reverses rankings (\S\ref{sec:res:warm}).
+\item On an SSD with direct I/O, lookup latency is a linear function of the misses
+($r=0.999$), so miss counts predict latency (\S\ref{sec:res:e2e}).
 \end{enumerate}
 \item Recommendations for practitioners and a checklist for evaluating filter-tuning
 methods (\S\ref{sec:lessons}).
 \end{enumerate}
-
-\authnote{Once the end-to-end SSD runs (\S\ref{sec:res:e2e}) are redone, add one sentence
-here on whether the miss counts translate into latency.}

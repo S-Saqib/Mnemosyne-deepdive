@@ -12,13 +12,13 @@ query file, and prints RocksDB's block cache statistics by block type. Workloads
 generated with KVBench's \texttt{load\_gen}~\cite{zhu2024kvbench}. Generation is
 deterministic, so every method sees the same keys in the same order.
 
-We ran all experiments on a server with two Intel Xeon Gold 6126 CPUs (24 cores), 187\,GB
-of DRAM and Ubuntu 24.04 (Linux 6.8, GCC 13.3). Databases are stored on a RAM file system
-(\texttt{tmpfs}) without direct I/O. We do not measure time. Every block cache miss is a
-read that a disk-based deployment would issue to the device, so miss counts do not depend
-on the device and can be reproduced exactly.
-\authnote{The README lists the authors' original testbed (Xeon Gold 6230, Optane). State
-here which machine ran which experiment.}
+All experiments in this paper ran on one server with two Intel Xeon Gold 6126 CPUs (24
+cores), 187\,GB of DRAM and Ubuntu 24.04 (Linux 6.8, GCC 13.3). Databases are stored on a
+RAM file system (\texttt{tmpfs}) without direct I/O, and several configurations run in
+parallel. We therefore do not measure time, except in \S\ref{sec:res:e2e}, which runs one
+configuration at a time on a SATA SSD with direct I/O. Every block cache miss is a read
+that a disk-based deployment would issue to the device, so miss counts do not depend on
+the device.
 
 \subsection{Equal Memory}
 \label{sec:method:memory}
@@ -46,8 +46,8 @@ cache.
 
 \textbf{One cache shard.} RocksDB shards its LRU cache by default. With small caches,
 each shard is then smaller than the metadata of one large file, and shards fill
-unevenly. All results except those marked \rerun use a single shard, which isolates the
-effect of the allocation from that of sharding.
+unevenly. All results use a single shard, which isolates the effect of the allocation
+from that of sharding.
 
 \subsection{Metrics}
 \label{sec:method:metrics}
@@ -68,14 +68,19 @@ and SST files, 4\,KB blocks and no compression. This gives about 2{,}070 SST fil
 $L_3$--$L_6$, with 7.6\,MB of index blocks and 3.05\,MB of filters at 12 bits-per-key.
 We then run 1M point lookups, of which a fraction $Z$ are zero-result. Existing and
 zero-result lookups are interleaved. Existing lookups are uniform over the loaded keys,
-and zero-result lookups are uniform over the key space. The query phase contains no
-writes unless stated otherwise. The database is small so that we can run the more than
+and zero-result lookups are uniform over the key space. In the skewed workloads, both
+kinds of lookups instead follow a normal distribution. \texttt{load\_gen} centers it on
+the smallest key, with a standard deviation of $\sigma/62$ of the key range, so 95\% of
+the lookups fall into the lowest 3\% ($\sigma{=}1$) or 16\% ($\sigma{=}5$) of the keys.
+The hot keys are therefore a contiguous range, which is the favorable case for per-file
+methods: only the few files covering that range are hot.
+\authnote{Check the 62 against \texttt{load\_gen}'s source before submission.}
+The query phase contains no writes unless stated otherwise. The database is small so that we can run the more than
 2{,}500 method--configuration pairs in this paper. Because the budget scales with $X$, the
 metadata-to-cache ratio and the number of files per level are what matter, and they
 match a larger database with proportionally larger files.
-\expnote{Repeat the baseline (\S\ref{sec:res:baseline}) with 20M and 200M keys and
-proportionally larger memtables, files and cache, to show that the conclusions do not
-depend on scale.}
+\S\ref{sec:res:e2e} repeats the default experiment with 20M keys and 10\,MB files and
+finds the same results.
 
 \begin{table}[t]
 \centering
@@ -91,52 +96,55 @@ Entries, key/value size & \textbf{2M}, \textbf{64\,B/960\,B} \\
 Size ratio $T$, compression & \textbf{10}, \textbf{none} \\
 Bits-per-key $b$ & 6, \textbf{12}, 18 \\
 Zero-result lookups $Z$ & 0, 20, 40, \textbf{60}, 80, 100\% \\
-Lookup distribution & \textbf{uniform}, normal $\sigma{=}5$, normal $\sigma{=}1$ \\
-Memory budget $Y$ (\,$\times X$) & 0.5, 1.25, \textbf{2}, 8, 32, 128, 512 \\
+Lookup distribution & \textbf{uniform}, normal $\sigma{=}5$, $\sigma{=}1$, Zipf \\
+Memory budget $Y$ (\,$\times X$) & 0.5, 0.75, 1, 1.25, 1.5, \textbf{2}, 8, \dots, 512 \\
 SST file / memtable size & 64\,K, 256\,K, \textbf{1\,M}, 4\,M, 16\,M, 64\,M \\
 Data block size & \textbf{4\,K}, 8\,K, 16\,K, 32\,K \\
 Key span of levels & \textbf{as loaded}, 5 controlled layouts (Tab.~\ref{tab:span}) \\
-Fill order & fillseq, \textbf{filluniquerandom}, fillrandom \\
+Fill order & fillseq, fillmostlyseq, \textbf{filluniquerandom}, fillrandom \\
 Point:range mix & 0:100 \dots\ \textbf{100:0} (100-entry scans) \\
 Read:write mix & \textbf{100:0} \dots\ 0:100 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-\subsection{Cache Warmth}
+\subsection{Cache State at Query Start}
 \label{sec:method:warm}
 
-The driver loads and queries each method in turn. Monkey, Mnemosyne and SHaMBa reopen
-their database with the block cache used during loading, so their query phase starts
-\emph{warm}. RocksDB, Mnemosyne$^{+}$ (which copies Mnemosyne's database) and ElasticBF
-start with a \emph{cold}, empty cache. The cold methods pay roughly one index miss and
-one filter miss per SST file (about 2{,}000 of each). The warm methods start with a cache
-that also holds metadata of files that compaction has already deleted. We report results
-as measured and quantify the effect in \S\ref{sec:res:warm}.
-\expnote{Rerun every experiment with an empty block cache for all methods before the
-query phase, and add the warm-cache run as a sensitivity result. This is the most
-important rerun before submission.}
+The driver loads and queries each method in turn. In the code we started from, Monkey,
+Mnemosyne and SHaMBa reopened their database with the block cache used during loading,
+so their query phase started \emph{warm}. RocksDB, Mnemosyne$^{+}$ (which copies
+Mnemosyne's database) and ElasticBF started with an empty, \emph{cold} cache. The warm
+caches also held index and filter blocks of files that compaction had already deleted.
+This mix changes results by up to a third (\S\ref{sec:res:warm}) and is easy to miss,
+because the cache state is not part of any method's description.
+
+We therefore empty the block cache of every method right before its query phase, after
+any warm-up lookups, and log what it held. Every method then starts cold, pays the same
+initial index and filter misses (about one of each per SST file), and is measured only
+on lookups. Each method's database is destroyed after its run, so concurrent
+configurations never share files. The warm-cache results are kept only for the
+comparison in \S\ref{sec:res:warm}.
 
 \subsection{Threats to Validity}
 \label{sec:method:threats}
 
 \emph{Repetitions.} Workload generation and the engine are deterministic up to the
 timing of background compactions. That timing changes which files exist and therefore
-the false positives. Each data point is a single run. The default configuration ($b=12$,
-2X, uniform) was run independently by three of our experiments, which gives a first
-estimate of the variation. At $Z=60\%$, the three totals differ by 0.4\% (RocksDB),
-1.1\% (Monkey-BU), 0.1\% (Mnemosyne), 1.8\% (ElasticBF) and 2.8\% (SHaMBa). Across all
-bits-per-key and $Z\le 80\%$, two runs differ by at most 4.1\%. At $Z=100\%$, where only
-a few thousand misses remain, they differ by up to 20\%. Differences of a few percent
-between methods are therefore \emph{not} rankings, and we do not interpret them as such.
-\expnote{Three runs per point, with min/max error bars or a table of the coefficient of
-variation; this also tells how many of the small differences in \S\ref{sec:results} are
-noise.}
+the false positives. We ran the baseline, key-span and fill-order experiments three
+times. Plots show the mean, with bars from the minimum to the maximum. In the default
+configuration ($b=12$, 2X, uniform, $Z=60\%$), the three totals differ by 1.1\%
+(RocksDB), 0.1\% (Monkey-BU and Monkey-TD), less than 0.01\% (Mnemosyne and
+Mnemosyne$^{+}$), 1.3\% (ElasticBF) and 2.0\% (SHaMBa). Across these experiments with
+$Z\le 80\%$, the runs of RocksDB, Monkey and Mnemosyne differ by at most 5.3\%, and those
+of ElasticBF and SHaMBa by at most 7.7\%; the median spread over all points is 0.2\%. At
+$Z=100\%$, where only a few thousand misses remain, they differ by up to 34\%. Differences of a few
+percent between methods are therefore \emph{not} rankings, and we do not interpret them
+as such.
 \emph{Re-implementations.} ElasticBF has no public code, and its behavior depends on
 choices the paper leaves open, such as how compaction outputs inherit hotness. SHaMBa's
 thresholds differ between its paper (0.1/0.2) and its code (0.01/0.02), and we use the
-code's. \expnote{Sensitivity of ElasticBF to its segment size and lifetime, and of SHaMBa
-to its thresholds and its skip policy (none, P, F).}
+code's. \S\ref{sec:res:sens} varies the parameters of both.
 \emph{Misses vs.\ time.} Avoiding misses is what every method targets, but CPU costs
 (hashing, probing modules, maintaining statistics) are not captured; see
 \S\ref{sec:res:e2e}.

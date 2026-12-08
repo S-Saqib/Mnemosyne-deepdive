@@ -15,36 +15,47 @@ ROOT = os.path.abspath(os.path.join(PAPER, '..'))
 
 # paper item -> (description, experiments as in data/runs.csv, job ids of runs/run_log.tsv)
 ITEMS = [
-    ('Fig. fig_baseline.pdf, Table tab:fp, Table tab:bpk',
-     'lookup mix and bits-per-key (3 runs)', ['cache-miss'], ['cache-miss']),
-    ('Fig. fig_cache_size.pdf', 'memory budget 0.5X-512X, three lookup distributions',
-     ['cache-size', 'cache-size-normal-sigma5.0', 'cache-size-normal-sigma1.0'], ['cache-size']),
-    ('Fig. fig_cache_fine.pdf', 'memory budget 0.75X-1.5X at 6, 12, 18 bits-per-key',
-     ['cache-size-fine'], ['cache-size-fine']),
-    ('Fig. fig_warm.pdf, Table tab:warm', 'empty vs. loading cache at the start of the lookups',
+    ('Fig. fig_baseline.pdf, Table tab:fp, Sec. 4.11 (filter memory)',
+     'lookup mix and bits-per-key (3 runs)', ['cache-miss'], ['cache-miss'], ''),
+    ('Fig. fig_warm.pdf, Sec. 4.2', 'empty vs. loading cache at the start of the lookups',
      ['cache-size', 'cache-size-normal-sigma5.0', 'cache-size-normal-sigma1.0', '(warm) cache-size*'],
-     ['cache-size', '(archived, 2026-11-05: ./fig_cache_size.sh --dist all, see results-before-fresh-cache/)']),
+     ['cache-size'],
+     'The warm bars come from the archived runs of 2026-11-05 (`./fig_cache_size.sh --dist all` '
+     'before the fresh-cache change), in `results-before-fresh-cache/outputs/`; collect.py reads '
+     'them as source `warm`. The cache content at query start is logged by the new runs.'),
     ('Table tab:skew', 'lookup distributions',
      ['cache-miss', 'workload-miss-normal-sigma1.0', 'workload-miss-normal-sigma5.0', 'workload-miss-zipf',
-      'workload-miss-uniform-existing-normal1-zero'], ['cache-miss', 'workload-miss']),
+      'workload-miss-uniform-existing-normal1-zero'], ['cache-miss', 'workload-miss'], ''),
+    ('Fig. fig_cache_size.pdf (top)', 'memory budget 0.5X-512X, three lookup distributions',
+     ['cache-size', 'cache-size-normal-sigma5.0', 'cache-size-normal-sigma1.0'], ['cache-size'], ''),
+    ('Fig. fig_cache_size.pdf (bottom, fig_cache_fine.pdf)', 'memory budget 0.75X-1.5X at 6, 12, 18 bits-per-key',
+     ['cache-size-fine'], ['cache-size-fine'], ''),
     ('Fig. fig_layout_params.pdf (a, b)', 'SST file size, with RocksDB-Part',
-     ['sst-size', 'sst-size-normal-sigma5.0'], ['sst-uniform', 'sst-normal5']),
+     ['sst-size', 'sst-size-normal-sigma5.0'], ['sst-uniform', 'sst-normal5'], ''),
     ('Fig. fig_layout_params.pdf (c, d)', 'data block size, with RocksDB-Part',
-     ['block-size', 'block-size-normal-sigma5.0'], ['block-size-bpk12', 'block-size-bpk18']),
-    ('Fig. fig_order.pdf (a, b), Table tab:span', 'key span of the levels, 2X and 1.25X (3 runs, 3 seeds)',
-     ['key-span-*', 'key-span-bcc1.25-*'], ['key-span-2x', 'key-span-1.25x']),
+     ['block-size', 'block-size-normal-sigma5.0'], ['block-size-bpk12', 'block-size-bpk18'], ''),
+    ('Fig. fig_order.pdf (a, b), Table tab:span', 'key span of the levels, 2X and 1.25X (3 runs)',
+     ['key-span-*', 'key-span-bcc1.25-*'], ['key-span-2x', 'key-span-1.25x'],
+     'Run 3 of key-span-2x, equal layout, started after the working tree was switched to branch '
+     'exploratory (2026-11-27 13:28 UTC) and has no Monkey-Cov rows; there Monkey-Cov is the mean of runs 1-2.'),
     ('Fig. fig_order.pdf (c, d), Table tab:fill', 'fill order, 2X and 1.25X (3 runs)',
-     ['fill-order-*', 'fill-order-bcc1.25-*'], ['fill-order-2x', 'fill-order-1.25x']),
-    ('Fig. fig_rebuild.pdf', 'warm-up, filters rebuilt in place, measured lookups',
-     ['rebuild'], ['rebuild-workloads', 'rebuild', 'rebuild-control']),
-    ('Fig. fig_write_mix.pdf', 'inserts interleaved with zero-result lookups', ['write-mix'], ['write-mix']),
-    ('Fig. fig_mixes.pdf', 'point:range and read:write mixes', ['range-mix', 'rw-mix'], ['range-mix', 'rw-mix']),
-    ('Table tab:sens', 'ElasticBF and SHaMBa knobs', ['sensitivity'], ['sensitivity']),
-    ('Table tab:scale', '20M keys, 10 MB files', ['scale', 'cache-miss'], ['scale', 'cache-miss']),
-    ('Fig. fig_e2e.pdf', 'SSD, direct I/O, lookup latency', ['e2e'], ['e2e-ssd']),
-    ('Table tab:ycsb', 'YCSB A-D, F at two scales (methods of the YCSB binding)',
+     ['fill-order-*', 'fill-order-bcc1.25-*'], ['fill-order-2x', 'fill-order-1.25x'],
+     'Runs of fill-order-2x started after 2026-11-27 13:28 UTC (fillmostlyseq run 3, '
+     'filluniquerandom runs 2-3, fillrandom runs 2-3) have no Monkey-Cov rows; Monkey-Cov is '
+     'the mean of the runs that have it.'),
+    ('Fig. fig_rebuild.pdf (top of the workload-awareness figure)', 'warm-up, filters rebuilt in place, measured lookups',
+     ['rebuild'], ['rebuild-workloads', 'rebuild', 'rebuild-control'], ''),
+    ('Fig. fig_write_mix.pdf (bottom of the workload-awareness figure)', 'inserts interleaved with zero-result lookups',
+     ['write-mix'], ['write-mix'], ''),
+    ('Fig. fig_mixes.pdf', 'point:range and read:write mixes', ['range-mix', 'rw-mix'], ['range-mix', 'rw-mix'], ''),
+    ('Table tab:sens', 'ElasticBF and SHaMBa parameters', ['sensitivity'], ['sensitivity'], ''),
+    ('Sec. 4.12 (scale, text)', '20M keys, 10 MB files', ['scale', 'cache-miss'], ['scale', 'cache-miss'], ''),
+    ('Fig. fig_e2e.pdf', 'SSD, direct I/O, lookup latency', ['e2e'], ['e2e-ssd'], ''),
+    ('Table tab:ycsb', 'YCSB A-D, F at two sizes (methods of the YCSB-cpp binding)',
      ['YCSB-cpp/exp-th1_dynamic_cmpact_small_bpk12', 'YCSB-cpp/exp-th1_dynamic_cmpact_mid_bpk12'],
-     ['ycsb-small', 'ycsb-mid']),
+     ['ycsb-small', 'ycsb-mid'],
+     'Throughputs are in `YCSB-cpp/exp-th1_dynamic_cmpact_<size>_bpk12/` (`ycsb_agg_exp.txt` or '
+     '`ycdb_agg_exp.txt`) and at the end of the job logs.'),
 ]
 
 
@@ -69,7 +80,7 @@ def main():
              'described in the paper (2x Xeon Gold 6126, 187 GB, `/dev/shm` for databases, the SATA SSD',
              'for the end-to-end and YCSB runs).',
              '']
-    for item, desc, exps, jobs in ITEMS:
+    for item, desc, exps, jobs, note in ITEMS:
         lines.append('## %s' % item)
         lines.append('')
         lines.append('%s. Experiments: %s.' % (desc, ', '.join('`%s`' % e for e in exps)))
@@ -82,6 +93,9 @@ def main():
                 lines.append('| %s | `%s` | %s | %s | %s | `%s` |' % (j, r['command'], r['start'], r['end'], r['exit'], r['log']))
             else:
                 lines.append('| %s | (not run yet) | | | | |' % j)
+        if note:
+            lines.append('Note: ' + note)
+            lines.append('')
         lines.append('')
     with open(os.path.join(PAPER, 'RUNS.md'), 'w') as f:
         f.write('\n'.join(lines) + '\n')

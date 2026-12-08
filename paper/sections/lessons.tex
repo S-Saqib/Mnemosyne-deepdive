@@ -8,43 +8,48 @@ Table~\ref{tab:reco} condenses our results into a decision guide. Its main point
 these.
 
 \textbf{R1. Size the cache before tuning the filters.} Whether the index and filter
-blocks fit in the block cache matters more than how the filter bits are allocated. Below
-1X, every method loses hundreds of thousands of index misses. At 2X and above, the best
-and worst allocations that cache their filters differ by less than the run-to-run
-variation, unless lookups are mostly zero-result. Check the size of the index and filter
-blocks (with \texttt{cache\_index\_and\_filter\_blocks}, the property
-\texttt{rocksdb.block-cache-entry-stats} reports the cache usage by block role) and give
-the cache at least twice that.
+blocks fit in the block cache matters more than how the filter bits are allocated. At 1X
+and below, every method loses more than a hundred thousand index misses, and small
+differences in cached footprint reorder the methods. From 1.5X on, RocksDB, Monkey and
+Mnemosyne are within 1.4\% of each other unless lookups are mostly zero-result. Check
+the size of the index and filter blocks (with \texttt{cache\_index\_and\_filter\_blocks},
+the property \texttt{rocksdb.block-cache-entry-stats} reports the cache usage by block
+role) and give the cache at least 1.5 to 2 times that.
 
-\textbf{R2. Use a level-aware allocation by default.} Monkey's allocation needs only the
-level sizes and has no runtime cost. In its bottom-up form, it was within a few percent
-of the best caching method in every experiment. It removes 24--60\% of false positives. Use the level sizes the tree will
-have after the expected growth, not those after the load: levels created later receive
-no filter in a load-time Monkey.
+\textbf{R2. Use a level-aware allocation, and keep it current.} Moving bits to the upper
+levels halves the FPR and pays off at 6 bits-per-key or with mostly zero-result lookups
+(6--30\% fewer misses than RocksDB). After a bulk load followed by reads, Monkey computed
+once from the level sizes does this at no runtime cost. When the tree changes, the
+allocation must change with it. A Monkey list fixed at load time went stale under writes
+and had up to $7\times$ RocksDB's misses, while recomputing the optimum at every flush and
+compaction (Mnemosyne) had 33--58\% fewer misses than RocksDB.
 
-\textbf{R3. Turn on workload-aware allocation only where it can act.} Mnemosyne's
-allocation acts when filters are rebuilt, so it helps where lookups and compactions
-interleave and the access pattern is stable across compactions. After a bulk load
-followed by reads, it behaves like Monkey and adds statistics overhead.
-Mnemosyne$^{+}$'s per-file windows cost memory per file, which matters with small files.
+\textbf{R3. Do not expect per-file lookup statistics to pay off in read-mostly
+databases.} Statistics can only act when filters are rebuilt, which happens during
+compactions. After a bulk load, Mnemosyne$^{+}$ falls back to the statistics-free
+allocation. Under writes, it was behind Mnemosyne in every case we measured, and its
+per-file counters cost memory that matters with small files.
 
 \textbf{R4. Hotness-driven and pressure-driven methods are regime-specific.} ElasticBF
-wins with skewed lookups and a small budget (6 bits-per-key) and loses 6--16\% elsewhere
-at 2X memory.
-Its fixed per-segment metadata makes it a poor fit for small files or tight budgets.
-SHaMBa wins when metadata does not fit (small files, large blocks) because it caches
-fewer filter bytes. Under its default policy it loses up to 44\% when memory is
-sufficient. Use both only when you know you are in their regime.
+wins with skewed lookups and few bits-per-key, including under writes. Its fixed
+per-segment metadata is its main cost: use segments as large as the files (1\,MB here),
+with which it beats RocksDB at 6 bits-per-key and ties it at 12. Do not use it with small
+files or tight budgets. SHaMBa wins when metadata does not fit (below 1X at 12 or more
+bits-per-key, small files, large blocks) because it caches fewer filter bytes. Above that,
+its skipping costs 13--42\% more misses, and SHaMBa without skipping behaves like RocksDB.
 
-\textbf{R5. Prefer files of 1\,MB or more and 4--8\,KB blocks for point lookups} when the
+\textbf{R5. Prefer files of 4\,MB or more and 4--8\,KB blocks for point lookups} when the
 cache is sized relative to metadata. Smaller files multiply index blocks and per-file
-state. Larger blocks make each data block admission evict more metadata.
+state. Larger blocks make each data block admission evict more metadata. Partitioned
+index and filters do not replace a larger cache: at equal memory they had more misses
+than RocksDB at every file size up to 4\,MB.
 
-\textbf{R6. Know your fill order.} Sequential or time-ordered ingestion produces
+\textbf{R6. Know your fill order, but do not tune for it.} Sequential ingestion produces
 disjoint levels. Zero-result lookups then probe one level and are cheap whatever the
-allocation. Random ingestion leaves upper levels that cover a varying fraction of the key
-space. A filter model that weights each level by its coverage
-(\S\ref{sec:res:span}) is a free improvement that we expect to matter most there.
+allocation, and Monkey's allocation is never applied because files only move down.
+Random ingestion leaves upper levels that cover a varying and run-dependent part of the
+key space. Weighting each level by its coverage is sound, but in a leveled tree, where
+the last level holds 90\% of the keys, it changes the filters too little to matter.
 
 \begin{table}[t]
 \centering
@@ -57,11 +62,11 @@ run-to-run variation.}
 \toprule
 Situation & Recommendation \\
 \midrule
-Cache $\ge$2X metadata, $\ge$12 bits/key, $\le$80\% zero-result & Any caching method; RocksDB default is fine \\
-Mostly zero-result lookups or $\le$6 bits/key & Monkey (level-aware) \\
-Lookups interleaved with compactions, stable hot set & Mnemosyne \\
-Skewed lookups, small filter budget & ElasticBF \\
-Cache $<$1X metadata, small files or large blocks & SHaMBa, or partitioned metadata (to test) \\
+Cache $\ge$1.5X metadata, $\ge$12 bits/key, $\le$80\% zero-result & Any of RocksDB, Monkey, Mnemosyne \\
+Mostly zero-result lookups or $\le$6 bits/key, read-only & Monkey (level-aware) \\
+Lookups interleaved with writes & Mnemosyne (recomputed per compaction) \\
+Skewed lookups, $\le$6 bits/key & ElasticBF with large segments \\
+Cache $<$1X metadata, small files or large blocks & SHaMBa \\
 Sequential / time-ordered fills & Any; filters matter little \\
 \bottomrule
 \end{tabular}
@@ -79,27 +84,35 @@ block cache (units, segment metadata, statistics, windows) to its budget, and re
 when a method's fixed memory exceeds it (\S\ref{sec:method:memory},
 \S\ref{sec:res:memory}).
 \item \textbf{Report actual filter sizes,} not nominal bits-per-key; they differ by up to
-13\% (\S\ref{sec:res:filtermem}).
+9\%, which is enough to reorder methods near 1X (\S\ref{sec:res:filtermem}).
 \item \textbf{Split I/O by block type.} A method can save false-positive data reads and
 lose more in index misses (\S\ref{sec:res:layout}, \S\ref{sec:res:span}).
 \item \textbf{Control the cache state.} Start every method from the same cache state and
-say which; warm caches hold stale metadata (\S\ref{sec:res:warm}).
+say which. Caches left by loading held up to 85\% metadata of deleted files and changed
+results by up to 33\% (\S\ref{sec:res:warm}).
 \item \textbf{Report the cache configuration:} sharding, high-priority ratio, pinning.
 Default sharding gives small caches shards smaller than one file's metadata.
+\item \textbf{Say when filters are built relative to the lookups.} Workload-aware
+methods act only on filters built after lookups were observed. A bulk load followed by
+reads gives them nothing to act on (\S\ref{sec:res:mnemosyne}).
 \item \textbf{Describe the tree layout,} including the coverage of each level and the
 fill order, not just the number of levels (\S\ref{sec:res:span}, \S\ref{sec:res:fill}).
 \item \textbf{Separate the regimes.} Sweep the memory budget across the metadata size,
 the zero-result fraction up to 100\%, and the bits-per-key down to 6 or less. Single
 operating points can make any method look best.
-\item \textbf{Repeat runs.} Compaction timing changes false-positive counts by up to 20\%
-when they are small (\S\ref{sec:method:threats}).
+\item \textbf{Tune every baseline.} ElasticBF's segment size and SHaMBa's skip policy
+change their misses by up to $2\times$ (\S\ref{sec:res:sens}).
+\item \textbf{Repeat runs.} Compaction timing changes misses by up to 8\% at $Z\le80\%$
+and by up to 34\% when they are few (\S\ref{sec:method:threats}).
 \end{enumerate}
 
 \subsection{Open Questions}
 \label{sec:lessons:open}
 
-Three of our observations are not yet explained, and each is a candidate for future
-designs: (i) why Mnemosyne loses index blocks faster than Monkey when the cache is
-1.25X the metadata (\S\ref{sec:res:span}); (ii) why \texttt{fillseq} trees have more index
-misses at 1.25X (\S\ref{sec:res:fill}); and (iii) whether a coverage-aware Monkey closes the
-gap to workload-aware allocation (\S\ref{sec:res:span}).
+Three observations are not yet explained, and each is a candidate for future work:
+(i) why Mnemosyne$^{+}$ loses all its filters when a level is compacted into itself, and
+whether its statistics help once filters are rebuilt after lookups
+(\S\ref{sec:res:mnemosyne}); (ii) why the cache charge per filter byte differs by up to
+10 points between methods with similar filter sizes, which decides rankings near 1X
+(\S\ref{sec:res:memory}); and (iii) where Mnemosyne's 4--5\,$\mu$s of extra latency per
+lookup comes from (\S\ref{sec:res:e2e}).

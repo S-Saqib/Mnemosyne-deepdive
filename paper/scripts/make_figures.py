@@ -129,7 +129,7 @@ def present(data, experiment, methods, source='new'):
     return [m for m in methods if m in names]
 
 
-def dotplot(ax, cats, methods, value, log=False, width=0.8):
+def dotplot(ax, cats, methods, value, log=False, width=0.8, fmt=kfmt):
     """One dot per method within every category (mean, min-max bar)."""
     n = len(methods)
     lo = ax.get_ylim()[0]
@@ -151,7 +151,7 @@ def dotplot(ax, cats, methods, value, log=False, width=0.8):
     ax.set_xlim(-0.5, len(cats) - 0.5)
     if log:
         ax.set_yscale("log")
-    ax.yaxis.set_major_formatter(FuncFormatter(kfmt))
+    ax.yaxis.set_major_formatter(FuncFormatter(fmt))
 
 
 def lines(ax, xs, methods, value, log_y=False, fmt=kfmt):
@@ -360,24 +360,36 @@ def fig_order(d, out):
 
 
 def fig_rebuild(d, out):
-    """Warm-up lookups, filters rebuilt in place, then the measured lookups (12 bits/key)."""
+    """Warm-up lookups, filters rebuilt in place (R=1) or not (R=0), then the measured
+    lookups, 100% zero-result. Mnemosyne+ is left out: after the rewrite its filters never
+    hit in the cache (see the text)."""
     name = "fig_rebuild.pdf"
     if not d.has('rebuild'):
         return skip(name, 'no rebuild')
+    methods = [m for m in ALL if m != "mnemosyne-plus"]
     workloads = ["uniform", "normal5", "zerohot", "shifted"]
     labels = ["uniform", "normal\n$\\sigma$=5", "zero-result\nhot range", "hot range\nmoves"]
     fig, axes = plt.subplots(1, 2, figsize=(DOUBLE, 1.8))
-    for ax, (z, title, log) in zip(axes, [('1.0', "(a) 100% zero-result lookups (log scale)", True),
-                                         ('0.6', "(b) 60% zero-result lookups", False)]):
-        if log:
-            ax.set_ylim(100, 3e5)
-        else:
-            ax.set_ylim(0, 6.5e5)
-        dotplot(ax, workloads, ALL, lambda c, m: stat(d.values('rebuild', m, total, bpk='12', Z=z, W=c, R='1')), log=log)
-        ax.set_xticklabels(labels, fontsize=6.5)
-        ax.set_title(title)
+    axes[0].set_ylim(5e3, 6e5)
+    dotplot(axes[0], workloads, methods,
+            lambda c, m: stat(d.values('rebuild', m, total, bpk='6', Z='1.0', W=c, R='1')), log=True)
+    axes[0].set_title("(a) 6 bits/key, rebuilt: misses (log scale)")
     axes[0].set_ylabel("Block cache misses")
-    legend_top(fig, ALL, y=0.97)
+
+    def ratio(c, m):
+        r1 = d.values('rebuild', m, total, bpk='12', Z='1.0', W=c, R='1')
+        r0 = d.values('rebuild', m, total, bpk='12', Z='1.0', W=c, R='0')
+        if not r1 or not r0:
+            return None
+        v = (sum(r1) / len(r1)) / (sum(r0) / len(r0))
+        return v, v, v
+    axes[1].set_ylim(0.5, 2.5)
+    dotplot(axes[1], workloads, methods, ratio, fmt=lambda v, _p: "%gx" % v)
+    axes[1].axhline(1, color="#52514e", lw=0.6)
+    axes[1].set_title("(b) 12 bits/key: misses rebuilt / not rebuilt")
+    for ax in axes:
+        ax.set_xticklabels(labels, fontsize=6.5)
+    legend_top(fig, methods, y=0.97)
     fig.tight_layout(rect=(0, 0, 1, 0.9))
     save(fig, out, name)
 
@@ -446,12 +458,13 @@ def fig_e2e(d, out):
     fig, axes = plt.subplots(1, 2, figsize=(DOUBLE, 1.8), gridspec_kw={"width_ratios": [3, 2]})
     zs = ["0.0", "0.6", "1.0"]
     cats = ["%s bpk, %d%%" % (b, round(float(z) * 100)) for b in ["6", "12", "18"] for z in zs]
-    axes[0].set_ylim(0, None)
 
     def lat(c, m):
         b, z = c.split(" bpk, ")
         z = "%.1f" % (float(z.rstrip('%')) / 100)
         return stat([1000 * v for v in d.values('e2e', m, lambda r: f(r, 'latency_ms'), bpk=b, Z=z)])
+    top = max((s[2] for c in cats for m in ALL for s in [lat(c, m)] if s), default=1)
+    axes[0].set_ylim(0, top * 1.08)
     dotplot(axes[0], cats, ALL, lat)
     axes[0].yaxis.set_major_formatter(FuncFormatter(lambda v, _p: "%g" % v))
     axes[0].set_xticklabels([c.replace(", ", "\n") for c in cats], fontsize=6)
